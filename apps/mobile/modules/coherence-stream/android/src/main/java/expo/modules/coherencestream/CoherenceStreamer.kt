@@ -20,6 +20,7 @@ import android.os.HandlerThread
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Range
+import android.view.OrientationEventListener
 import android.view.Surface
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -75,6 +76,10 @@ internal class CoherenceStreamer(
   private var streamPort = Protocol.DEFAULT_PORT
   private var activeFacing = "back"
   private var torchEnabled = false
+  @Volatile private var currentSensorOrientation = 90
+  @Volatile private var deviceRotationDegrees = 0
+  @Volatile private var currentStreamRotation = 90
+  private var orientationListener: OrientationEventListener? = null
 
   fun setPreviewSurface(surface: Surface?) {
     previewSurface = surface
@@ -101,6 +106,7 @@ internal class CoherenceStreamer(
     sendQueue.clear()
 
     acquireWakeLock()
+    startOrientationListener()
     startCameraThread()
     startMediaCodec()
     openCamera(activeFacing)
@@ -114,6 +120,7 @@ internal class CoherenceStreamer(
     if (!running.getAndSet(false)) {
       return
     }
+    stopOrientationListener()
     closeClient()
     try {
       serverSocket?.close()
@@ -411,7 +418,10 @@ internal class CoherenceStreamer(
       return
     }
 
-    val bestRange = pickBestFpsRange(manager.getCameraCharacteristics(cameraId), streamFps)
+    val chars = manager.getCameraCharacteristics(cameraId)
+    currentSensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: if (facing == "front") 270 else 90
+    updateComputedRotation(sendIfChanged = true)
+    val bestRange = pickBestFpsRange(chars, streamFps)
 
     try {
       manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
@@ -580,13 +590,56 @@ internal class CoherenceStreamer(
     }
   }
 
+  private fun startOrientationListener() {
+    val listener = object : OrientationEventListener(context) {
+      override fun onOrientationChanged(orientation: Int) {
+        if (orientation == ORIENTATION_UNKNOWN) return
+        val snapped = when {
+          orientation >= 315 || orientation < 45 -> 0
+          orientation in 45 until 135 -> 270
+          orientation in 135 until 225 -> 180
+          else -> 90
+        }
+        if (snapped != deviceRotationDegrees) {
+          deviceRotationDegrees = snapped
+          updateComputedRotation(sendIfChanged = true)
+        }
+      }
+    }
+    if (listener.canDetectOrientation()) {
+      listener.enable()
+    }
+    orientationListener = listener
+  }
+
+  private fun stopOrientationListener() {
+    try {
+      orientationListener?.disable()
+    } catch (_: Exception) {}
+    orientationListener = null
+  }
+
+  private fun updateComputedRotation(sendIfChanged: Boolean) {
+    val next = if (activeFacing == "front") {
+      (currentSensorOrientation + deviceRotationDegrees) % 360
+    } else {
+      (currentSensorOrientation - deviceRotationDegrees + 360) % 360
+    }
+    if (next != currentStreamRotation) {
+      currentStreamRotation = next
+      if (sendIfChanged && clientOut != null) {
+        sendVideoConfig()
+      }
+    }
+  }
+
   private fun sendVideoConfig() {
     val cfgJson = JSONObject().apply {
       put("width", streamWidth)
       put("height", streamHeight)
       put("fps", streamFps)
       put("codec", "h264")
-      put("rotation", 0)
+      put("rotation", currentStreamRotation)
     }.toString().toByteArray(Charsets.UTF_8)
     enqueueControlPacket(Protocol.MSG_VIDEO_CONFIG, nowUs(), cfgJson)
   }

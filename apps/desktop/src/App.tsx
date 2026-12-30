@@ -8,7 +8,9 @@ import {
   EyeIcon,
   EyeOffIcon,
   FlipCameraIcon,
+  MirrorIcon,
   RefreshIcon,
+  RotateIcon,
   TorchIcon,
   UsbIcon,
   WifiIcon,
@@ -83,6 +85,8 @@ function App() {
   const [previewVisible, setPreviewVisible] = useState(true);
   const [scanningUsb, setScanningUsb] = useState(false);
   const [quality, setQuality] = useState<QualityPreset>("smooth");
+  const [rotationOffset, setRotationOffset] = useState(0);
+  const [mirror, setMirror] = useState(false);
 
   const isConnected = status === "connected";
   const isConnecting = status === "connecting";
@@ -256,6 +260,8 @@ function App() {
 
           <VideoPreview
             active={isConnected && previewVisible}
+            rotationOffset={rotationOffset}
+            mirror={mirror}
             className={`preview-canvas ${isConnected && previewVisible ? "visible" : "hidden"}`}
           />
 
@@ -447,6 +453,25 @@ function App() {
               >
                 <TorchIcon size={15} />
                 <span>{torchOn ? "Torch on" : "Torch"}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-soft btn-circle"
+                onClick={() => setRotationOffset((r) => (r + 90) % 360)}
+                aria-label="Rotate video 90 degrees"
+                title="Rotate 90°"
+              >
+                <RotateIcon size={15} />
+              </button>
+              <button
+                type="button"
+                className={`btn btn-circle ${mirror ? "btn-primary" : "btn-soft"}`}
+                onClick={() => setMirror((m) => !m)}
+                aria-pressed={mirror}
+                aria-label="Mirror video horizontally"
+                title="Mirror"
+              >
+                <MirrorIcon size={15} />
               </button>
               <select
                 aria-label="Stream quality preset"

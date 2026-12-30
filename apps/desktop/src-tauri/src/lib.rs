@@ -209,7 +209,8 @@ fn set_preview_enabled(state: State<'_, AppState>, enabled: bool) {
     state.preview_enabled.store(enabled, Ordering::Relaxed);
 }
 
-/// Pull-based preview frame endpoint: returns `[width: u32_le, height: u32_le, seq: u64_le, ...i420]`
+/// Pull-based preview frame endpoint: returns
+/// `[width: u32_le, height: u32_le, seq: u64_le, rotation: u16_le, reserved: u16_le, ...i420]`
 /// when a newer frame is available, or empty bytes if unchanged/paused. Prevents IPC queue lag.
 #[tauri::command]
 fn pull_preview_frame(state: State<'_, AppState>, after_seq: u64) -> Response {
@@ -231,10 +232,12 @@ fn pull_preview_frame(state: State<'_, AppState>, after_seq: u64) -> Response {
         return Response::new(Vec::new());
     };
 
-    let mut packet = Vec::with_capacity(16 + frame.i420.len());
+    let mut packet = Vec::with_capacity(20 + frame.i420.len());
     packet.extend_from_slice(&frame.width.to_le_bytes());
     packet.extend_from_slice(&frame.height.to_le_bytes());
     packet.extend_from_slice(&seq.to_le_bytes());
+    packet.extend_from_slice(&frame.rotation.to_le_bytes());
+    packet.extend_from_slice(&0u16.to_le_bytes());
     packet.extend_from_slice(&frame.i420);
     Response::new(packet)
 }

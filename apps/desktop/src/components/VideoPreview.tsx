@@ -3,15 +3,18 @@ import { invoke } from "@tauri-apps/api/core";
 
 interface VideoPreviewProps {
   active: boolean;
+  rotationOffset?: number;
+  mirror?: boolean;
   className?: string;
 }
 
 const VERT_SRC = `
 attribute vec2 aPos;
 attribute vec2 aTex;
+uniform float uMirror;
 varying vec2 vTex;
 void main() {
-  gl_Position = vec4(aPos, 0.0, 1.0);
+  gl_Position = vec4(aPos.x * uMirror, aPos.y, 0.0, 1.0);
   vTex = aTex;
 }
 `;
@@ -33,13 +36,24 @@ void main() {
 }
 `;
 
+// Vertex quad order: BL(-1,-1), BR(1,-1), TL(-1,1), TR(1,1)
+const ROTATION_QUADS: Record<number, Float32Array> = {
+  0: new Float32Array([-1, -1, 0, 1,  1, -1, 1, 1,  -1, 1, 0, 0,  1, 1, 1, 0]),
+  90: new Float32Array([-1, -1, 1, 1,  1, -1, 1, 0,  -1, 1, 0, 1,  1, 1, 0, 0]),
+  180: new Float32Array([-1, -1, 1, 0,  1, -1, 0, 0,  -1, 1, 1, 1,  1, 1, 0, 1]),
+  270: new Float32Array([-1, -1, 0, 0,  1, -1, 0, 1,  -1, 1, 1, 0,  1, 1, 1, 1]),
+};
+
 interface GlContextState {
   gl: WebGLRenderingContext;
+  vbo: WebGLBuffer;
   texY: WebGLTexture;
   texU: WebGLTexture;
   texV: WebGLTexture;
+  mirrorLoc: WebGLUniformLocation | null;
   width: number;
   height: number;
+  appliedRot: number;
 }
 
 function createPlaneTexture(gl: WebGLRenderingContext, unit: number): WebGLTexture | null {
@@ -77,15 +91,10 @@ function initWebGl(canvas: HTMLCanvasElement): GlContextState | null {
   gl.linkProgram(prog);
   gl.useProgram(prog);
 
-  const quad = new Float32Array([
-    -1, -1, 0, 1,
-     1, -1, 1, 1,
-    -1,  1, 0, 0,
-     1,  1, 1, 0,
-  ]);
   const vbo = gl.createBuffer();
+  if (!vbo) return null;
   gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-  gl.bufferData(gl.ARRAY_BUFFER, quad, gl.STATIC_DRAW);
+  gl.bufferData(gl.ARRAY_BUFFER, ROTATION_QUADS[0], gl.DYNAMIC_DRAW);
 
   const posLoc = gl.getAttribLocation(prog, "aPos");
   const texLoc = gl.getAttribLocation(prog, "aTex");
@@ -99,12 +108,24 @@ function initWebGl(canvas: HTMLCanvasElement): GlContextState | null {
   const texV = createPlaneTexture(gl, 2);
   if (!texY || !texU || !texV) return null;
 
+  const mirrorLoc = gl.getUniformLocation(prog, "uMirror");
+  gl.uniform1f(mirrorLoc, 1.0);
   gl.uniform1i(gl.getUniformLocation(prog, "texY"), 0);
   gl.uniform1i(gl.getUniformLocation(prog, "texU"), 1);
   gl.uniform1i(gl.getUniformLocation(prog, "texV"), 2);
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
 
-  return { gl, texY, texU, texV, width: 0, height: 0 };
+  return {
+    gl,
+    vbo,
+    texY,
+    texU,
+    texV,
+    mirrorLoc,
+    width: 0,
+    height: 0,
+    appliedRot: 0,
+  };
 }
 
 function uploadPlane(
@@ -125,8 +146,51 @@ function uploadPlane(
   }
 }
 
-export function VideoPreview({ active, className }: VideoPreviewProps) {
+function normalizeRotation(deg: number): 0 | 90 | 180 | 270 {
+  const n = ((Math.round(deg / 90) * 90) % 360 + 360) % 360;
+  if (n === 90 || n === 180 || n === 270) return n;
+  return 0;
+}
+
+export function VideoPreview({
+  active,
+  rotationOffset = 0,
+  mirror = false,
+  className,
+}: VideoPreviewProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rotationOffsetRef = useRef(rotationOffset);
+  const mirrorRef = useRef(mirror);
+  const streamRotRef = useRef(0);
+  const glStateRef = useRef<GlContextState | null>(null);
+
+  rotationOffsetRef.current = rotationOffset;
+  mirrorRef.current = mirror;
+
+  useEffect(() => {
+    const glState = glStateRef.current;
+    if (!glState || glState.width === 0 || glState.height === 0) return;
+
+    const totalRot = normalizeRotation(streamRotRef.current + rotationOffset);
+    const { gl, vbo, mirrorLoc, width, height } = glState;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const dispW = totalRot === 90 || totalRot === 270 ? height : width;
+    const dispH = totalRot === 90 || totalRot === 270 ? width : height;
+    if (canvas.width !== dispW || canvas.height !== dispH) {
+      canvas.width = dispW;
+      canvas.height = dispH;
+      gl.viewport(0, 0, dispW, dispH);
+    }
+    if (glState.appliedRot !== totalRot) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, ROTATION_QUADS[totalRot]);
+      glState.appliedRot = totalRot;
+    }
+    gl.uniform1f(mirrorLoc, mirror ? -1.0 : 1.0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }, [rotationOffset, mirror]);
 
   useEffect(() => {
     if (!active) return;
@@ -135,6 +199,7 @@ export function VideoPreview({ active, className }: VideoPreviewProps) {
     if (!canvas) return;
     const glState = initWebGl(canvas);
     if (!glState) return;
+    glStateRef.current = glState;
 
     let cancelled = false;
     let inFlight = false;
@@ -147,7 +212,7 @@ export function VideoPreview({ active, className }: VideoPreviewProps) {
         inFlight = true;
         invoke<ArrayBuffer>("pull_preview_frame", { afterSeq: lastSeq })
           .then((buf) => {
-            if (cancelled || !(buf instanceof ArrayBuffer) || buf.byteLength < 16) {
+            if (cancelled || !(buf instanceof ArrayBuffer) || buf.byteLength < 20) {
               return;
             }
             const view = new DataView(buf);
@@ -156,34 +221,47 @@ export function VideoPreview({ active, className }: VideoPreviewProps) {
             const seqLo = view.getUint32(8, true);
             const seqHi = view.getUint32(12, true);
             const seq = seqLo + seqHi * 0x100000000;
+            const streamRot = view.getUint16(16, true);
 
             const yLen = width * height;
             const cw = width >> 1;
             const ch = height >> 1;
             const uvLen = cw * ch;
-            if (width === 0 || height === 0 || buf.byteLength < 16 + yLen + 2 * uvLen) {
+            if (width === 0 || height === 0 || buf.byteLength < 20 + yLen + 2 * uvLen) {
               return;
             }
 
             lastSeq = seq;
-            const yPlane = new Uint8Array(buf, 16, yLen);
-            const uPlane = new Uint8Array(buf, 16 + yLen, uvLen);
-            const vPlane = new Uint8Array(buf, 16 + yLen + uvLen, uvLen);
+            streamRotRef.current = streamRot;
 
-            const { gl, texY, texU, texV } = glState;
-            const sameSize = glState.width === width && glState.height === height;
-            if (!sameSize) {
-              canvas.width = width;
-              canvas.height = height;
-              gl.viewport(0, 0, width, height);
+            const yPlane = new Uint8Array(buf, 20, yLen);
+            const uPlane = new Uint8Array(buf, 20 + yLen, uvLen);
+            const vPlane = new Uint8Array(buf, 20 + yLen + uvLen, uvLen);
+
+            const totalRot = normalizeRotation(streamRot + rotationOffsetRef.current);
+            const dispW = totalRot === 90 || totalRot === 270 ? height : width;
+            const dispH = totalRot === 90 || totalRot === 270 ? width : height;
+
+            const { gl, vbo, texY, texU, texV, mirrorLoc } = glState;
+            const sameTexSize = glState.width === width && glState.height === height;
+            if (canvas.width !== dispW || canvas.height !== dispH) {
+              canvas.width = dispW;
+              canvas.height = dispH;
+              gl.viewport(0, 0, dispW, dispH);
+            }
+            if (glState.appliedRot !== totalRot) {
+              gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+              gl.bufferSubData(gl.ARRAY_BUFFER, 0, ROTATION_QUADS[totalRot]);
+              glState.appliedRot = totalRot;
             }
 
-            uploadPlane(gl, 0, texY, width, height, yPlane, sameSize);
-            uploadPlane(gl, 1, texU, cw, ch, uPlane, sameSize);
-            uploadPlane(gl, 2, texV, cw, ch, vPlane, sameSize);
+            uploadPlane(gl, 0, texY, width, height, yPlane, sameTexSize);
+            uploadPlane(gl, 1, texU, cw, ch, uPlane, sameTexSize);
+            uploadPlane(gl, 2, texV, cw, ch, vPlane, sameTexSize);
             glState.width = width;
             glState.height = height;
 
+            gl.uniform1f(mirrorLoc, mirrorRef.current ? -1.0 : 1.0);
             gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
           })
           .catch(() => {})
@@ -198,6 +276,7 @@ export function VideoPreview({ active, className }: VideoPreviewProps) {
     return () => {
       cancelled = true;
       cancelAnimationFrame(rafId);
+      glStateRef.current = null;
     };
   }, [active]);
 
