@@ -1,0 +1,71 @@
+# Docs & local AI context
+docs/
+.claude/
+.cursor/
+
+# Dependencies & package managers
+node_modules/
+.pnpm-store/
+
+# Rust / Cargo & native driver builds
+target/
+**/*.rs.bk
+*.pdb
+*.ilk
+*.obj
+
+# Tauri v2
+apps/desktop/dist/
+apps/desktop/dist-ssr/
+apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/target/
+
+# Expo / React Native / Android (CNG prebuild & signing)
+apps/mobile/.expo/
+apps/mobile/.expo-verify/
+apps/mobile/dist/
+apps/mobile/web-build/
+apps/mobile/expo-env.d.ts
+apps/mobile/.kotlin/
+apps/mobile/.metro-health-check*
+apps/mobile/android/
+apps/mobile/ios/
+*.jks
+*.keystore
+*.p8
+*.p12
+*.key
+*.mobileprovision
+*.orig.*
+
+# Environment & local overrides
+.env
+.env.*
+!.env.example
+*.local
+
+# TypeScript, Vite & caches
+*.tsbuildinfo
+.vite/
+coverage/
+
+# Editors & IDEs
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Logs & OS
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,21 @@
+{
+  "name": "coherence",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@10.30.2",
+  "scripts": {
+    "desktop:dev": "pnpm --filter @coherence/desktop tauri dev",
+    "desktop:build": "pnpm --filter @coherence/desktop tauri build",
+    "mobile:start": "pnpm --filter @coherence/mobile start",
+    "mobile:android": "pnpm --filter @coherence/mobile android",
+    "typecheck": "pnpm -r --if-present typecheck"
+  },
+  "pnpm": {
+    "overrides": {
+      "react": "19.3.0",
+      "react-dom": "19.3.0",
+      "@types/react": "~19.3.0",
+      "@types/react-dom": "~19.3.0"
+    }
+  }
+}
