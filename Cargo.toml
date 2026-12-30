@@ -2,7 +2,16 @@
 resolver = "2"
 members = [
   "apps/desktop/src-tauri",
+  "crates/coherence-protocol",
+  "crates/coherence-core",
 ]
+
+# Keep video codec crates fast even in `tauri dev` debug builds.
+[profile.dev.package.openh264]
+opt-level = 3
+
+[profile.dev.package.openh264-sys2]
+opt-level = 3
 
 [profile.release]
 codegen-units = 1
