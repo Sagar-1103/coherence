@@ -629,9 +629,9 @@ export default function App() {
 
   async function handleToggleAuthPin(enabled: boolean) {
     if (!CoherenceStream) return;
-    const nextPin = enabled ? String(Math.floor(1000 + Math.random() * 9000)) : null;
-    setAuthPin(nextPin);
-    await CoherenceStream.setAuthPin(nextPin);
+    await CoherenceStream.setAuthPin(enabled ? "RANDOM" : null);
+    const updated = CoherenceStream.getStatus();
+    setAuthPin(updated.authPin ?? null);
   }
 
   function handleDimmerPress() {
@@ -860,7 +860,9 @@ export default function App() {
                         ? "Pairing with Coherence Desktop…"
                         : !CoherenceStream
                           ? "Run pnpm exec expo run:android to enable Camera2 streaming."
-                          : "Open Coherence Desktop and connect via Wi-Fi radar, QR code, or USB.")}
+                          : authPin
+                            ? `Wi-Fi PIN: ${authPin} · Connect via radar, QR code, or USB.`
+                            : "Open Coherence Desktop and connect via Wi-Fi radar, QR code, or USB.")}
                   </Text>
                   {CoherenceStream && (
                     <View style={styles.stageActionRow}>
@@ -1759,7 +1761,7 @@ export default function App() {
                       <Text style={styles.rowSub}>
                         {authPin
                           ? `PIN: ${authPin} (required on Wi-Fi)`
-                          : "Require 4-digit PIN on shared Wi-Fi"}
+                          : "Off (unprotected on shared Wi-Fi)"}
                       </Text>
                     </View>
                     <View style={styles.miniSegmentGroup}>
@@ -1780,7 +1782,7 @@ export default function App() {
                                 active && styles.miniSegmentTextActive,
                               ]}
                             >
-                              {enabled ? "On" : "Off"}
+                              {enabled ? (authPin ? "Rotate" : "On") : "Off"}
                             </Text>
                           </Pressable>
                         );

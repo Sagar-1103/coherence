@@ -17,10 +17,11 @@ pub struct VcamStatus {
 #[cfg(windows)]
 mod platform {
     use super::VcamStatus;
+    use sha2::{Digest, Sha256};
     use std::ffi::c_void;
     use std::os::windows::process::CommandExt;
-    use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::path::{Component, Path, PathBuf};
+    use std::process::{Command, Output};
     use std::ptr;
 
     const VCAM_DLL_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/coherence_vcam.dll"));
@@ -166,6 +167,112 @@ mod platform {
 
     fn ps_escape(s: &str) -> String {
         s.replace('\'', "''")
+    }
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &b in bytes {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        hex_encode(&Sha256::digest(bytes))
+    }
+
+    fn csprng_hex(num_bytes: usize) -> Result<String, String> {
+        let mut buf = vec![0u8; num_bytes];
+        getrandom::fill(&mut buf).map_err(|e| format!("CSPRNG error: {e}"))?;
+        Ok(hex_encode(&buf))
+    }
+
+    fn base64_encode(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+        let mut i = 0;
+        while i < input.len() {
+            let b0 = input[i];
+            let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+            let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+            let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(if i + 1 < input.len() {
+                TABLE[((n >> 6) & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if i + 2 < input.len() {
+                TABLE[(n & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            i += 3;
+        }
+        out
+    }
+
+    fn encode_ps_utf16le_base64(script: &str) -> String {
+        let mut bytes = Vec::with_capacity(script.len() * 2);
+        for unit in script.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        base64_encode(&bytes)
+    }
+
+    fn program_data_coherence_dir() -> PathBuf {
+        let program_data =
+            std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_string());
+        PathBuf::from(program_data).join("Coherence")
+    }
+
+    fn is_allowed_uninstall_path(path: &Path, expected_filename: &str) -> bool {
+        if path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return false;
+        }
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        if !fname.eq_ignore_ascii_case(expected_filename) {
+            return false;
+        }
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        parent
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&program_data_coherence_dir().to_string_lossy())
+    }
+
+    fn user_staging_dir() -> Result<PathBuf, String> {
+        let suffix = csprng_hex(8)?;
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(program_data_coherence_dir);
+        let dir = base.join("Coherence").join(format!("staging-{suffix}"));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Failed to prepare user staging directory: {e}"))?;
+        Ok(dir)
+    }
+
+    fn run_elevated_powershell(elevated_script: &str, uac_err_prefix: &str) -> Result<Output, String> {
+        let inner_b64 = encode_ps_utf16le_base64(elevated_script);
+        let launcher = format!(
+            "$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{inner_b64}'); exit $p.ExitCode"
+        );
+        let outer_b64 = encode_ps_utf16le_base64(&launcher);
+        Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand", &outer_b64])
+            .output()
+            .map_err(|e| format!("{uac_err_prefix}: {e}"))
     }
 
     fn is_browser_locked_old_dll() -> bool {
@@ -445,17 +552,20 @@ mod platform {
             .parent()
             .ok_or_else(|| "Invalid virtual camera destination path".to_string())?;
 
-        let temp_dir = std::env::temp_dir();
-        let stage_dll = temp_dir.join("coherence_vcam_stage.dll");
-        let stage_mf_dll = temp_dir.join("coherence_vcam_mf_stage.dll");
-        let script_path = temp_dir.join("coherence_install_vcam.ps1");
-        let moved_marker = temp_dir.join("coherence_vcam_locked.flag");
-        let _ = std::fs::remove_file(&moved_marker);
+        let staging_dir = user_staging_dir()?;
+        let stage_dll = staging_dir.join("coherence_vcam.dll");
+        let stage_mf_dll = staging_dir.join("coherence_vcam_mf.dll");
+        let vcam_sha256 = sha256_hex(VCAM_DLL_BYTES);
+        let vcam_mf_sha256 = sha256_hex(VCAM_MF_DLL_BYTES);
 
-        std::fs::write(&stage_dll, VCAM_DLL_BYTES)
-            .map_err(|e| format!("Failed to stage coherence_vcam.dll: {e}"))?;
-        std::fs::write(&stage_mf_dll, VCAM_MF_DLL_BYTES)
-            .map_err(|e| format!("Failed to stage coherence_vcam_mf.dll: {e}"))?;
+        if let Err(e) = std::fs::write(&stage_dll, VCAM_DLL_BYTES) {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return Err(format!("Failed to stage coherence_vcam.dll: {e}"));
+        }
+        if let Err(e) = std::fs::write(&stage_mf_dll, VCAM_MF_DLL_BYTES) {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            return Err(format!("Failed to stage coherence_vcam_mf.dll: {e}"));
+        }
 
         stop_mf_session();
 
@@ -480,59 +590,51 @@ mod platform {
                 "$dir = '{}'\r\n",
                 "$dst = '{}'\r\n",
                 "$src = '{}'\r\n",
+                "$srcHash = '{}'\r\n",
                 "$dstMf = '{}'\r\n",
                 "$srcMf = '{}'\r\n",
-                "$marker = '{}'\r\n",
+                "$srcMfHash = '{}'\r\n",
+                "$moved = $false\r\n",
                 "New-Item -ItemType Directory -Force -Path $dir | Out-Null\r\n",
-                "foreach ($pair in @(@($src, $dst), @($srcMf, $dstMf))) {{\r\n",
-                "    $s = $pair[0]; $d = $pair[1]\r\n",
+                "foreach ($item in @(@($src, $dst, $srcHash), @($srcMf, $dstMf, $srcMfHash))) {{\r\n",
+                "    $s = $item[0]; $d = $item[1]; $expectedHash = $item[2]\r\n",
+                "    $actual = (Get-FileHash -LiteralPath $s -Algorithm SHA256).Hash.ToLowerInvariant()\r\n",
+                "    if ($actual -ne $expectedHash) {{ throw \"Staged binary integrity check failed for $s\" }}\r\n",
                 "    if (Test-Path -LiteralPath $d) {{\r\n",
                 "        try {{ Copy-Item -LiteralPath $s -Destination $d -Force }} catch {{\r\n",
                 "            $old = \"$d.old\"\r\n",
                 "            if (Test-Path -LiteralPath $old) {{ Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }}\r\n",
                 "            Move-Item -LiteralPath $d -Destination $old -Force\r\n",
                 "            Copy-Item -LiteralPath $s -Destination $d -Force\r\n",
-                "            '1' | Set-Content -LiteralPath $marker -Encoding Ascii\r\n",
+                "            $moved = $true\r\n",
                 "        }}\r\n",
                 "    }} else {{\r\n",
                 "        Copy-Item -LiteralPath $s -Destination $d -Force\r\n",
                 "    }}\r\n",
+                "    $dstActual = (Get-FileHash -LiteralPath $d -Algorithm SHA256).Hash.ToLowerInvariant()\r\n",
+                "    if ($dstActual -ne $expectedHash) {{ throw \"Installed binary integrity check failed for $d\" }}\r\n",
                 "}}\r\n",
                 "$p = Start-Process -FilePath \"$env:SystemRoot\\System32\\regsvr32.exe\" -ArgumentList @('/s', $dst) -Wait -PassThru -NoNewWindow\r\n",
                 "if ($p.ExitCode -ne 0) {{ throw \"regsvr32 failed with exit code $($p.ExitCode)\" }}\r\n",
-                "{}\r\n"
+                "{}\r\n",
+                "if ($moved) {{ exit 2 }} else {{ exit 0 }}\r\n"
             ),
             ps_escape(&target_dir.to_string_lossy()),
             ps_escape(&target_dll.to_string_lossy()),
             ps_escape(&stage_dll.to_string_lossy()),
+            vcam_sha256,
             ps_escape(&target_mf_dll.to_string_lossy()),
             ps_escape(&stage_mf_dll.to_string_lossy()),
-            ps_escape(&moved_marker.to_string_lossy()),
+            vcam_mf_sha256,
             register_mf_line,
         );
 
-        std::fs::write(&script_path, script)
-            .map_err(|e| format!("Failed to write virtual camera setup script: {e}"))?;
-
-        let launcher = format!(
-            "$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{}'); exit $p.ExitCode",
-            ps_escape(&script_path.to_string_lossy()),
-        );
-
-        let output = Command::new("powershell.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &launcher])
-            .output()
-            .map_err(|e| format!("Failed to launch UAC prompt: {e}"));
-
-        let was_locked = moved_marker.exists();
-        let _ = std::fs::remove_file(&stage_dll);
-        let _ = std::fs::remove_file(&stage_mf_dll);
-        let _ = std::fs::remove_file(&script_path);
-        let _ = std::fs::remove_file(&moved_marker);
+        let output = run_elevated_powershell(&script, "Failed to launch UAC prompt");
+        let _ = std::fs::remove_dir_all(&staging_dir);
 
         let output = output?;
-        if !output.status.success() {
+        let exit_code = output.status.code();
+        if exit_code != Some(0) && exit_code != Some(2) {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             return Err(if stderr.is_empty() {
                 "Virtual camera installation was cancelled or did not complete.".to_string()
@@ -540,6 +642,7 @@ mod platform {
                 format!("Virtual camera registration failed: {stderr}")
             });
         }
+        let was_locked = exit_code == Some(2);
 
         if target_mode == "mf" {
             ensure_mf_session_started();
@@ -567,13 +670,13 @@ mod platform {
         stop_mf_session();
         let existing_path = hklm_read_default_string(CLSID_INPROC_KEY)
             .map(PathBuf::from)
+            .filter(|p| is_allowed_uninstall_path(p, "coherence_vcam.dll"))
             .unwrap_or_else(target_dll_path);
         let existing_mf = hklm_read_default_string(CLSID_MF_INPROC_KEY)
             .map(PathBuf::from)
+            .filter(|p| is_allowed_uninstall_path(p, "coherence_vcam_mf.dll"))
             .unwrap_or_else(target_mf_dll_path);
 
-        let temp_dir = std::env::temp_dir();
-        let script_path = temp_dir.join("coherence_uninstall_vcam.ps1");
         let script = format!(
             concat!(
                 "$ErrorActionPreference = 'Stop'\r\n",
@@ -590,22 +693,7 @@ mod platform {
             ps_escape(&existing_mf.to_string_lossy()),
         );
 
-        std::fs::write(&script_path, script)
-            .map_err(|e| format!("Failed to write uninstall script: {e}"))?;
-
-        let launcher = format!(
-            "$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','{}'); exit $p.ExitCode",
-            ps_escape(&script_path.to_string_lossy()),
-        );
-
-        let output = Command::new("powershell.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &launcher])
-            .output()
-            .map_err(|e| format!("Failed to launch UAC prompt: {e}"));
-
-        let _ = std::fs::remove_file(&script_path);
-        let output = output?;
+        let output = run_elevated_powershell(&script, "Failed to launch UAC prompt")?;
         if !output.status.success() {
             return Err("Virtual camera removal was cancelled or failed.".to_string());
         }
@@ -613,55 +701,35 @@ mod platform {
     }
 
     pub fn install_vb_cable() -> Result<(), String> {
-        let temp_dir = std::env::temp_dir().join("coherence-vbcable");
-        let zip_path = temp_dir.join("VBCABLE_Driver_Pack45.zip");
-        let script_path = std::env::temp_dir().join("coherence_install_vbcable.ps1");
-        let _ = std::fs::remove_dir_all(&temp_dir);
-        std::fs::create_dir_all(&temp_dir)
-            .map_err(|e| format!("Failed to prepare VB-CABLE temp directory: {e}"))?;
-
+        let rand = csprng_hex(8)?;
         let script = format!(
             concat!(
                 "$ErrorActionPreference = 'Stop'\r\n",
                 "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12\r\n",
-                "$url = 'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip'\r\n",
-                "$zip = '{}'\r\n",
-                "$dest = '{}'\r\n",
-                "Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip\r\n",
-                "Expand-Archive -LiteralPath $zip -DestinationPath $dest -Force\r\n",
-                "$exe = Join-Path $dest 'VBCABLE_Setup_x64.exe'\r\n",
-                "if (-not (Test-Path -LiteralPath $exe)) {{ $exe = Join-Path $dest 'VBCABLE_Setup.exe' }}\r\n",
-                "if (-not (Test-Path -LiteralPath $exe)) {{ throw 'VB-CABLE installer executable not found in archive.' }}\r\n",
-                "$sig = Get-AuthenticodeSignature -FilePath $exe\r\n",
-                "if ($sig.Status -ne 'Valid' -or ($sig.SignerCertificate.Subject -notmatch 'VB-Audio|BUREL VINCENT')) {{\r\n",
-                "    throw \"Authenticode signature verification failed ($($sig.Status): $($sig.SignerCertificate.Subject)).\"\r\n",
-                "}}\r\n",
-                "$p = Start-Process -FilePath $exe -Verb RunAs -Wait -PassThru -ArgumentList @('-i', '-h')\r\n",
-                "if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {{ throw \"VB-CABLE setup exited with $($p.ExitCode)\" }}\r\n"
+                "$work = Join-Path $env:SystemRoot 'Temp\\coherence-vbcable-{rand}'\r\n",
+                "New-Item -ItemType Directory -Force -Path $work | Out-Null\r\n",
+                "try {{\r\n",
+                "    $url = 'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip'\r\n",
+                "    $zip = Join-Path $work 'VBCABLE_Driver_Pack45.zip'\r\n",
+                "    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip\r\n",
+                "    Expand-Archive -LiteralPath $zip -DestinationPath $work -Force\r\n",
+                "    $exe = Join-Path $work 'VBCABLE_Setup_x64.exe'\r\n",
+                "    if (-not (Test-Path -LiteralPath $exe)) {{ $exe = Join-Path $work 'VBCABLE_Setup.exe' }}\r\n",
+                "    if (-not (Test-Path -LiteralPath $exe)) {{ throw 'VB-CABLE installer executable not found in archive.' }}\r\n",
+                "    $sig = Get-AuthenticodeSignature -FilePath $exe\r\n",
+                "    if ($sig.Status -ne 'Valid' -or ($sig.SignerCertificate.Subject -notmatch 'VB-Audio|BUREL VINCENT')) {{\r\n",
+                "        throw \"Authenticode signature verification failed ($($sig.Status): $($sig.SignerCertificate.Subject)).\"\r\n",
+                "    }}\r\n",
+                "    $p = Start-Process -FilePath $exe -Wait -PassThru -ArgumentList @('-i', '-h')\r\n",
+                "    if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {{ throw \"VB-CABLE setup exited with $($p.ExitCode)\" }}\r\n",
+                "}} finally {{\r\n",
+                "    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue\r\n",
+                "}}\r\n"
             ),
-            ps_escape(&zip_path.to_string_lossy()),
-            ps_escape(&temp_dir.to_string_lossy()),
+            rand = rand,
         );
 
-        std::fs::write(&script_path, script)
-            .map_err(|e| format!("Failed to write VB-CABLE installer script: {e}"))?;
-
-        let output = Command::new("powershell.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                &script_path.to_string_lossy(),
-            ])
-            .output()
-            .map_err(|e| format!("Failed to launch VB-CABLE setup: {e}"));
-
-        let _ = std::fs::remove_file(&script_path);
-        let _ = std::fs::remove_dir_all(&temp_dir);
-
-        let output = output?;
+        let output = run_elevated_powershell(&script, "Failed to launch VB-CABLE setup")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             return Err(if stderr.is_empty() {
@@ -671,6 +739,35 @@ mod platform {
             });
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn uninstall_path_validation_rejects_arbitrary_locations() {
+            let valid = program_data_coherence_dir().join("coherence_vcam.dll");
+            assert!(is_allowed_uninstall_path(&valid, "coherence_vcam.dll"));
+            assert!(!is_allowed_uninstall_path(&valid, "coherence_vcam_mf.dll"));
+            assert!(!is_allowed_uninstall_path(
+                Path::new("C:\\Windows\\System32\\evil.dll"),
+                "coherence_vcam.dll"
+            ));
+            assert!(!is_allowed_uninstall_path(
+                &program_data_coherence_dir().join("..\\coherence_vcam.dll"),
+                "coherence_vcam.dll"
+            ));
+        }
+
+        #[test]
+        fn encoded_command_produces_shell_safe_base64() {
+            let encoded = encode_ps_utf16le_base64("Write-Output 'ok'");
+            assert!(!encoded.is_empty());
+            assert!(encoded
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')));
+        }
     }
 }
 

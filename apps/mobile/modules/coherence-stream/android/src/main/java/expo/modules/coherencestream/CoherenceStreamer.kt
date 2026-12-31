@@ -47,10 +47,17 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Collections
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 internal class CoherenceStreamer(
   private val context: Context
@@ -64,9 +71,20 @@ internal class CoherenceStreamer(
   @Volatile private var onStatus: ((Map<String, Any?>) -> Unit)? = null
   @Volatile private var onPermissionRequired: ((Map<String, Any?>) -> Unit)? = null
 
+  private data class FailedAuthState(
+    val count: Int,
+    val lockedUntilMs: Long
+  )
+
   private val listening = AtomicBoolean(false)
   private val streaming = AtomicBoolean(false)
   private val activeClientId = AtomicLong(0)
+  private val connectionSeq = AtomicLong(0)
+  private val pendingHandshakeSem = Semaphore(4)
+  private val secureRandom = SecureRandom()
+  private val pairedTokens = Collections.synchronizedSet(LinkedHashSet<String>())
+  private val failedAuthByIp = ConcurrentHashMap<String, FailedAuthState>()
+  private val clientSwapLock = Any()
   private var serverSocket: ServerSocket? = null
   private var discoverySocket: DatagramSocket? = null
   private var acceptThread: Thread? = null
@@ -137,7 +155,7 @@ internal class CoherenceStreamer(
   @Volatile private var supportsVideoStab = false
   @Volatile private var supportsFastNr = false
   @Volatile private var supportsFastEdge = false
-  @Volatile private var authPin: String? = null
+  @Volatile private var authPin: String? = generateRandomPin()
   @Volatile private var currentSensorOrientation = 90
   @Volatile private var deviceRotationDegrees = 0
   @Volatile private var currentStreamRotation = 90
@@ -595,18 +613,87 @@ internal class CoherenceStreamer(
     }
   }
 
+  private fun generateRandomPin(): String {
+    return (100_000 + secureRandom.nextInt(900_000)).toString()
+  }
+
+  private fun randomNonceHex(numBytes: Int = 16): String {
+    val buf = ByteArray(numBytes)
+    secureRandom.nextBytes(buf)
+    val hexChars = "0123456789abcdef"
+    val sb = StringBuilder(buf.size * 2)
+    for (b in buf) {
+      val v = b.toInt() and 0xff
+      sb.append(hexChars[v ushr 4])
+      sb.append(hexChars[v and 0x0f])
+    }
+    return sb.toString()
+  }
+
+  private fun hmacSha256Hex(secret: String, message: String): String {
+    val mac = Mac.getInstance("HmacSHA256")
+    mac.init(SecretKeySpec(secret.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+    val digest = mac.doFinal(message.toByteArray(Charsets.UTF_8))
+    val hexChars = "0123456789abcdef"
+    val sb = StringBuilder(digest.size * 2)
+    for (b in digest) {
+      val v = b.toInt() and 0xff
+      sb.append(hexChars[v ushr 4])
+      sb.append(hexChars[v and 0x0f])
+    }
+    return sb.toString()
+  }
+
+  private fun constantTimeEquals(a: String, b: String): Boolean {
+    return MessageDigest.isEqual(
+      a.toByteArray(Charsets.UTF_8),
+      b.toByteArray(Charsets.UTF_8)
+    )
+  }
+
+  private fun isIpRateLimited(ip: String?): Boolean {
+    if (ip.isNullOrEmpty()) return false
+    val state = failedAuthByIp[ip] ?: return false
+    val now = SystemClock.elapsedRealtime()
+    if (state.lockedUntilMs > now) return true
+    if (state.lockedUntilMs > 0L && now >= state.lockedUntilMs) {
+      failedAuthByIp.remove(ip)
+    }
+    return false
+  }
+
+  private fun recordAuthFailure(ip: String?) {
+    if (ip.isNullOrEmpty()) return
+    val now = SystemClock.elapsedRealtime()
+    failedAuthByIp.compute(ip) { _, prev ->
+      val nextCount = if (prev == null || (prev.lockedUntilMs in 1..now)) 1 else prev.count + 1
+      val lockUntil = if (nextCount >= 5) now + 30_000L else 0L
+      FailedAuthState(nextCount, lockUntil)
+    }
+  }
+
+  private fun clearAuthFailures(ip: String?) {
+    if (!ip.isNullOrEmpty()) {
+      failedAuthByIp.remove(ip)
+    }
+  }
+
   fun setAuthPin(pin: String?) {
-    val clean = pin?.trim()?.takeIf { it.isNotEmpty() }
-    authPin = clean
+    val trimmed = pin?.trim()
+    authPin = when {
+      trimmed.isNullOrEmpty() -> null
+      trimmed.equals("RANDOM", ignoreCase = true) -> generateRandomPin()
+      else -> trimmed
+    }
     emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
   }
 
   fun setQuality(width: Int, height: Int, fps: Int, bitrateBps: Int) {
     if (!streaming.get()) {
-      streamWidth = width
-      streamHeight = height
-      streamFps = fps
-      streamBitrate = bitrateBps
+      streamWidth = width.coerceIn(160, 3840)
+      streamHeight = height.coerceIn(120, 2160)
+      streamFps = fps.coerceIn(1, 60)
+      streamBitrate = bitrateBps.coerceIn(100_000, 30_000_000)
       emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
       return
     }
@@ -1180,9 +1267,15 @@ internal class CoherenceStreamer(
           } catch (_: Exception) {
             break
           }
-          val clientId = activeClientId.incrementAndGet()
-          closeClient()
-          Thread({ handleClient(sock, clientId) }, "CoherenceTcpClient-$clientId").start()
+          // Bound concurrent pre-auth handshakes and never drop active authenticated clients here.
+          if (!pendingHandshakeSem.tryAcquire()) {
+            try {
+              sock.close()
+            } catch (_: Exception) {}
+            continue
+          }
+          val seqId = connectionSeq.incrementAndGet()
+          Thread({ handleClient(sock) }, "CoherenceTcpClient-$seqId").start()
         }
       } catch (e: Exception) {
         if (listening.get()) {
@@ -1193,70 +1286,131 @@ internal class CoherenceStreamer(
     }, "CoherenceTcpServer").apply { start() }
   }
 
-  private fun handleClient(sock: Socket, clientId: Long) {
-    val out: OutputStream
-    val input: DataInputStream
-    try {
-      sock.tcpNoDelay = true
-      sock.keepAlive = true
-      sock.soTimeout = 14_000
-      sock.sendBufferSize = 65_536
-      out = sock.getOutputStream()
-      input = DataInputStream(BufferedInputStream(sock.getInputStream()))
-    } catch (_: Exception) {
+  private fun handleClient(sock: Socket) {
+    val remoteIp = sock.inetAddress?.hostAddress
+    val isLoopback = sock.inetAddress?.isLoopbackAddress == true
+    if (!isLoopback && isIpRateLimited(remoteIp)) {
+      pendingHandshakeSem.release()
       try {
         sock.close()
       } catch (_: Exception) {}
       return
     }
 
-    val expectedPin = authPin
-    val isLoopback = sock.inetAddress?.isLoopbackAddress == true
-    if (!expectedPin.isNullOrEmpty() && !isLoopback) {
+    val out: OutputStream
+    val input: DataInputStream
+    var handshakePermitHeld = true
+    try {
+      sock.tcpNoDelay = true
+      sock.keepAlive = true
+      sock.soTimeout = 5_000
+      sock.sendBufferSize = 65_536
+      out = sock.getOutputStream()
+      input = DataInputStream(BufferedInputStream(sock.getInputStream()))
+    } catch (_: Exception) {
+      pendingHandshakeSem.release()
       try {
-        val firstPkt = Protocol.readPacket(input)
-        val ok = if (firstPkt != null && firstPkt.type == Protocol.MSG_HELLO) {
-          val obj = JSONObject(String(firstPkt.payload, Charsets.UTF_8))
-          obj.optString("token") == expectedPin
-        } else {
-          false
+        sock.close()
+      } catch (_: Exception) {}
+      return
+    }
+
+    val supportedRes = querySupportedResolutions()
+    val resJsonArr = JSONArray().apply {
+      supportedRes.forEach { entry ->
+        put(JSONObject().apply {
+          put("width", entry["width"] ?: 1280)
+          put("height", entry["height"] ?: 720)
+          put("fps", entry["fps"] ?: 30)
+        })
+      }
+    }
+    val deviceLabel = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+
+    try {
+      // 1. Send challenge nonce before accepting any client session or swapping active client.
+      val challengeNonce = randomNonceHex(16)
+      val challengeJson = JSONObject().apply {
+        put("version", Protocol.PROTOCOL_VERSION)
+        put("device_name", deviceLabel)
+        put("token", JSONObject.NULL)
+        put("nonce", challengeNonce)
+        put("supported_resolutions", resJsonArr)
+      }.toString().toByteArray(Charsets.UTF_8)
+      Protocol.writePacket(out, Protocol.MSG_HELLO, 0, nowUs(), challengeJson)
+
+      // 2. Read client HelloMessage and verify challenge-response HMAC-SHA256 in constant time.
+      val firstPkt = Protocol.readPacket(input)
+      val expectedPin = authPin
+      val pairedSnapshot = synchronized(pairedTokens) { pairedTokens.toList() }
+      val secrets = buildList {
+        if (!expectedPin.isNullOrEmpty()) add(expectedPin)
+        addAll(pairedSnapshot)
+      }
+      val providedProof = if (firstPkt != null && firstPkt.type == Protocol.MSG_HELLO) {
+        JSONObject(String(firstPkt.payload, Charsets.UTF_8))
+          .optString("token", "")
+          .trim()
+          .lowercase()
+      } else {
+        ""
+      }
+
+      val validHello = firstPkt != null && firstPkt.type == Protocol.MSG_HELLO
+      val ok = validHello && (
+        isLoopback ||
+        secrets.isEmpty() ||
+        (providedProof.isNotEmpty() && secrets.any { secret ->
+          val expectedProof = hmacSha256Hex(secret, "CHRC_AUTH_V1:$challengeNonce")
+          constantTimeEquals(providedProof, expectedProof)
+        })
+      )
+
+      if (!ok) {
+        if (!isLoopback) {
+          recordAuthFailure(remoteIp)
         }
-        if (!ok) {
-          val rejJson = JSONObject().apply {
-            put("version", Protocol.PROTOCOL_VERSION)
-            put("device_name", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
-            put("token", "REJECTED")
-          }.toString().toByteArray(Charsets.UTF_8)
-          Protocol.writePacket(out, Protocol.MSG_HELLO, 0, nowUs(), rejJson)
-          try {
-            sock.shutdownOutput()
-            Thread.sleep(80)
-          } catch (_: Exception) {}
-          sock.close()
-          return
-        }
-      } catch (_: Exception) {
+        val rejJson = JSONObject().apply {
+          put("version", Protocol.PROTOCOL_VERSION)
+          put("device_name", deviceLabel)
+          put("token", "REJECTED")
+        }.toString().toByteArray(Charsets.UTF_8)
+        Protocol.writePacket(out, Protocol.MSG_HELLO, 0, nowUs(), rejJson)
         try {
-          sock.close()
+          sock.shutdownOutput()
+          Thread.sleep(80)
         } catch (_: Exception) {}
+        sock.close()
         return
+      }
+
+      clearAuthFailures(remoteIp)
+      sock.soTimeout = 14_000
+    } catch (_: Exception) {
+      try {
+        sock.close()
+      } catch (_: Exception) {}
+      return
+    } finally {
+      if (handshakePermitHeld) {
+        pendingHandshakeSem.release()
+        handshakePermitHeld = false
       }
     }
 
-    synchronized(clientLock) {
-      if (activeClientId.get() != clientId) {
-        try {
-          sock.close()
-        } catch (_: Exception) {}
-        return
+    // 3. Only after auth succeeds, cleanly replace any previous authenticated client.
+    val clientId: Long
+    synchronized(clientSwapLock) {
+      closeClient()
+      clientId = activeClientId.incrementAndGet()
+      synchronized(clientLock) {
+        clientSocket = sock
+        clientOut = out
+        dropUntilIdr = false
+        sendQueue.clear()
       }
-      clientSocket = sock
-      clientOut = out
-      dropUntilIdr = false
-      sendQueue.clear()
     }
 
-    val remoteIp = sock.inetAddress?.hostAddress
     syncPowerAndServiceState()
     emitStatus(currentState(), remoteIp)
 
@@ -1273,20 +1427,11 @@ internal class CoherenceStreamer(
       }
     }, "CoherenceTcpWriter-$clientId").apply { start() }
 
-    val supportedRes = querySupportedResolutions()
-    val resJsonArr = JSONArray().apply {
-      supportedRes.forEach { entry ->
-        put(JSONObject().apply {
-          put("width", entry["width"] ?: 1280)
-          put("height", entry["height"] ?: 720)
-          put("fps", entry["fps"] ?: 30)
-        })
-      }
-    }
     val helloJson = JSONObject().apply {
       put("version", Protocol.PROTOCOL_VERSION)
-      put("device_name", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
-      put("token", JSONObject.NULL)
+      put("device_name", deviceLabel)
+      put("token", "ACCEPTED")
+      put("nonce", JSONObject.NULL)
       put("supported_resolutions", resJsonArr)
     }.toString().toByteArray(Charsets.UTF_8)
     enqueueControlPacket(Protocol.MSG_HELLO, nowUs(), helloJson)
@@ -1573,10 +1718,10 @@ internal class CoherenceStreamer(
       val obj = JSONObject(jsonStr)
       when (obj.optString("cmd")) {
         "start_stream" -> {
-          val w = obj.optInt("width", streamWidth)
-          val h = obj.optInt("height", streamHeight)
-          val f = obj.optInt("fps", streamFps)
-          val br = obj.optInt("bitrate_bps", streamBitrate)
+          val w = obj.optInt("width", streamWidth).coerceIn(160, 3840)
+          val h = obj.optInt("height", streamHeight).coerceIn(120, 2160)
+          val f = obj.optInt("fps", streamFps).coerceIn(1, 60)
+          val br = obj.optInt("bitrate_bps", streamBitrate).coerceIn(100_000, 30_000_000)
           startStream(width = w, height = h, fps = f, bitrate = br, facing = activeFacing)
         }
         "stop_stream" -> stopStream()
@@ -1590,10 +1735,10 @@ internal class CoherenceStreamer(
         "set_rotation" -> setRotationOffset(obj.optInt("degrees", 0))
         "set_orientation_lock" -> setOrientationLock(obj.optString("mode", "auto"))
         "set_quality" -> {
-          val w = obj.optInt("width", streamWidth)
-          val h = obj.optInt("height", streamHeight)
-          val f = obj.optInt("fps", streamFps)
-          val br = obj.optInt("bitrate_bps", streamBitrate)
+          val w = obj.optInt("width", streamWidth).coerceIn(160, 3840)
+          val h = obj.optInt("height", streamHeight).coerceIn(120, 2160)
+          val f = obj.optInt("fps", streamFps).coerceIn(1, 60)
+          val br = obj.optInt("bitrate_bps", streamBitrate).coerceIn(100_000, 30_000_000)
           setQuality(w, h, f, br)
         }
         "set_audio" -> setAudioEnabled(obj.optBoolean("enabled", false))
@@ -1769,11 +1914,21 @@ internal class CoherenceStreamer(
       startListening(streamPort)
     }
 
+    // Store the scanned 256-bit secret locally for subsequent stream auth, and send only
+    // an HMAC-SHA256 proof bound to our stream port rather than the raw secret or Wi-Fi PIN.
+    synchronized(pairedTokens) {
+      if (pairedTokens.size >= 16) {
+        val oldest = pairedTokens.firstOrNull()
+        if (oldest != null) pairedTokens.remove(oldest)
+      }
+      pairedTokens.add(token)
+    }
+    val proof = hmacSha256Hex(token, "CHRC_PAIR_V1:$streamPort")
+
     val payloadJson = org.json.JSONObject().apply {
-      put("token", token)
-      put("ip", getLocalIpAddress() ?: "")
+      put("token", proof)
+      put("ip", "")
       put("port", streamPort)
-      put("pin", authPin ?: "")
       put("device_name", android.os.Build.MODEL ?: "Android")
     }.toString() + "\n"
     val payloadBytes = payloadJson.toByteArray(Charsets.UTF_8)

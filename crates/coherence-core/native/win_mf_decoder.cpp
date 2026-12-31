@@ -157,6 +157,7 @@ static void RefreshCurrentOutputDimensions(CoherenceMfDecoder* dec) {
 
 static bool CopySurfaceToI420(
     const uint8_t* src,
+    size_t src_bytes,
     LONG pitch,
     uint32_t coded_h,
     uint32_t w,
@@ -168,13 +169,47 @@ static bool CopySurfaceToI420(
 ) {
     w &= ~1U;
     h &= ~1U;
-    if (w < 16 || h < 16) return false;
+    if (!src || !out_i420 || !out_bytes) return false;
+    if (w < 16 || h < 16 || coded_h < h) return false;
     const size_t y_size = static_cast<size_t>(w) * h;
     const size_t uv_size = y_size / 4;
     const size_t total = y_size + uv_size * 2;
     if (out_capacity < total) return false;
 
-    const size_t stride = static_cast<size_t>(pitch < 0 ? -pitch : pitch);
+    if (pitch == 0) return false;
+    const size_t stride = pitch < 0 ? static_cast<size_t>(-static_cast<int64_t>(pitch)) : static_cast<size_t>(pitch);
+    if (stride < w) return false;
+
+    const uint32_t cw = w / 2;
+    const uint32_t ch = h / 2;
+    if (coded_h > SIZE_MAX / stride) return false;
+    const size_t uv_offset = static_cast<size_t>(coded_h) * stride;
+
+    if (IsSubType(subtype, MFVideoFormat_NV12)) {
+        const size_t last_uv_row = ch > 0 ? static_cast<size_t>(ch - 1) : 0;
+        if (last_uv_row > SIZE_MAX / stride) return false;
+        const size_t uv_tail = last_uv_row * stride;
+        if (uv_offset > SIZE_MAX - uv_tail) return false;
+        const size_t min_base = uv_offset + uv_tail;
+        if (min_base > SIZE_MAX - w || src_bytes < min_base + w) return false;
+    } else if (IsSubType(subtype, MFVideoFormat_IYUV)) {
+        const size_t uv_stride = stride / 2;
+        if (uv_stride < cw) return false;
+        const size_t coded_uv_rows = static_cast<size_t>(coded_h) / 2;
+        if (coded_uv_rows > SIZE_MAX / uv_stride) return false;
+        const size_t v_plane_delta = coded_uv_rows * uv_stride;
+        const size_t last_uv_row = ch > 0 ? static_cast<size_t>(ch - 1) : 0;
+        if (last_uv_row > SIZE_MAX / uv_stride) return false;
+        const size_t v_tail = last_uv_row * uv_stride;
+        if (uv_offset > SIZE_MAX - v_plane_delta) return false;
+        const size_t v_start = uv_offset + v_plane_delta;
+        if (v_start > SIZE_MAX - v_tail) return false;
+        const size_t min_base = v_start + v_tail;
+        if (min_base > SIZE_MAX - cw || src_bytes < min_base + cw) return false;
+    } else {
+        return false;
+    }
+
     uint8_t* dstY = out_i420;
     uint8_t* dstU = dstY + y_size;
     uint8_t* dstV = dstU + uv_size;
@@ -183,9 +218,7 @@ static bool CopySurfaceToI420(
         std::memcpy(dstY + static_cast<size_t>(y) * w, src + static_cast<size_t>(y) * stride, w);
     }
 
-    const uint8_t* srcUV = src + static_cast<size_t>(coded_h) * stride;
-    const uint32_t cw = w / 2;
-    const uint32_t ch = h / 2;
+    const uint8_t* srcUV = src + uv_offset;
 
     if (IsSubType(subtype, MFVideoFormat_NV12)) {
         for (uint32_t y = 0; y < ch; ++y) {
@@ -203,7 +236,7 @@ static bool CopySurfaceToI420(
 
     if (IsSubType(subtype, MFVideoFormat_IYUV)) {
         const size_t uv_stride = stride / 2;
-        const uint8_t* srcU = src + static_cast<size_t>(coded_h) * stride;
+        const uint8_t* srcU = src + uv_offset;
         const uint8_t* srcV = srcU + (static_cast<size_t>(coded_h) / 2) * uv_stride;
         for (uint32_t y = 0; y < ch; ++y) {
             std::memcpy(dstU + static_cast<size_t>(y) * cw, srcU + static_cast<size_t>(y) * uv_stride, cw);
@@ -266,8 +299,12 @@ static bool ExtractSampleToI420(
                 dec->d3d_ctx->CopySubresourceRegion(dec->staging_tex, 0, 0, 0, 0, tex, subres, nullptr);
                 D3D11_MAPPED_SUBRESOURCE mapped{};
                 if (SUCCEEDED(dec->d3d_ctx->Map(dec->staging_tex, 0, D3D11_MAP_READ, 0, &mapped))) {
+                    const size_t mapped_bytes =
+                        static_cast<size_t>(mapped.RowPitch) *
+                        (static_cast<size_t>(desc.Height) + static_cast<size_t>(desc.Height) / 2);
                     ok = CopySurfaceToI420(
                         static_cast<const uint8_t*>(mapped.pData),
+                        mapped_bytes,
                         static_cast<LONG>(mapped.RowPitch),
                         desc.Height,
                         std::min(w, desc.Width),
@@ -297,7 +334,9 @@ static bool ExtractSampleToI420(
         BYTE* scan0 = nullptr;
         LONG pitch = 0;
         if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch)) && scan0) {
-            ok = CopySurfaceToI420(scan0, pitch, ch, w, h, dec->out_subtype, out_i420, out_capacity, out_bytes);
+            const size_t stride2d = pitch < 0 ? static_cast<size_t>(-static_cast<int64_t>(pitch)) : static_cast<size_t>(pitch);
+            const size_t surface_bytes = stride2d * (static_cast<size_t>(ch) + static_cast<size_t>(ch) / 2);
+            ok = CopySurfaceToI420(scan0, surface_bytes, pitch, ch, w, h, dec->out_subtype, out_i420, out_capacity, out_bytes);
             buf2d->Unlock2D();
             if (ok) {
                 *out_w = w & ~1U;
@@ -309,17 +348,15 @@ static bool ExtractSampleToI420(
         return ok;
     }
 
-    // 3. Fallback to linear IMFMediaBuffer.
+    // 3. Fallback to linear IMFMediaBuffer: enforce exact curLen across both Y and UV planes.
     BYTE* ptr = nullptr;
     DWORD curLen = 0;
     if (SUCCEEDED(buf->Lock(&ptr, nullptr, &curLen)) && ptr) {
         const LONG stride = static_cast<LONG>(dec->default_stride > 0 ? dec->default_stride : w);
-        if (curLen >= static_cast<DWORD>(stride) * ch) {
-            ok = CopySurfaceToI420(ptr, stride, ch, w, h, dec->out_subtype, out_i420, out_capacity, out_bytes);
-            if (ok) {
-                *out_w = w & ~1U;
-                *out_h = h & ~1U;
-            }
+        ok = CopySurfaceToI420(ptr, static_cast<size_t>(curLen), stride, ch, w, h, dec->out_subtype, out_i420, out_capacity, out_bytes);
+        if (ok) {
+            *out_w = w & ~1U;
+            *out_h = h & ~1U;
         }
         buf->Unlock();
     }

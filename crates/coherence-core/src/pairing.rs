@@ -1,6 +1,4 @@
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use coherence_protocol::DEFAULT_PORT;
@@ -11,6 +9,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 
 use crate::discovery::collect_local_ipv4_addresses;
+use crate::security::{constant_time_eq, csprng_hex, hmac_sha256_hex};
 use crate::CoreError;
 
 pub const PAIRING_PORT: u16 = 47472;
@@ -62,14 +61,8 @@ impl Drop for PairingHandle {
 }
 
 fn generate_pairing_token() -> String {
-    let mut hasher = RandomState::new().build_hasher();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    hasher.write_u128(nanos);
-    hasher.write_u32(std::process::id());
-    format!("{:08x}", (hasher.finish() & 0xffff_ffff) as u32)
+    // 256-bit CSPRNG pairing secret (64 lowercase hex characters).
+    csprng_hex(32).expect("OS CSPRNG unavailable for pairing token")
 }
 
 fn render_qr_svg(payload: &str) -> Result<String, CoreError> {
@@ -118,26 +111,10 @@ async fn handle_pair_connection(
 
     let Ok(parsed) = serde_json::from_str::<IncomingPairPayload>(line.trim()) else {
         let _ = writer_half
-            .write_all(br#"{"ok":false,"error":"malformed payload"}"#)
+            .write_all(br#"{"ok":false,"error":"malformed payload"}\n"#)
             .await;
+        let _ = writer_half.shutdown().await;
         return None;
-    };
-
-    if parsed.token != expected_token {
-        let _ = writer_half
-            .write_all(br#"{"ok":false,"error":"invalid token"}"#)
-            .await;
-        return None;
-    }
-
-    let trimmed_ip = parsed.ip.trim();
-    let resolved_ip = if trimmed_ip.is_empty()
-        || trimmed_ip == "0.0.0.0"
-        || trimmed_ip.parse::<IpAddr>().is_err()
-    {
-        peer_addr.ip().to_string()
-    } else {
-        trimmed_ip.to_string()
     };
 
     let resolved_port = if parsed.port == 0 {
@@ -145,10 +122,32 @@ async fn handle_pair_connection(
     } else {
         parsed.port
     };
+
+    // Verify HMAC-SHA256 proof bound to this pairing token & target stream port;
+    // the raw QR token never crosses the wire in IncomingPairPayload.
+    let expected_proof = hmac_sha256_hex(
+        expected_token.as_bytes(),
+        format!("CHRC_PAIR_V1:{resolved_port}").as_bytes(),
+    );
+    let provided_proof = parsed.token.trim().to_ascii_lowercase();
+    if !constant_time_eq(provided_proof.as_bytes(), expected_proof.as_bytes()) {
+        let _ = writer_half
+            .write_all(br#"{"ok":false,"error":"invalid token"}\n"#)
+            .await;
+        let _ = writer_half.shutdown().await;
+        return None;
+    }
+
+    // Ignore any payload-claimed IP and always bind strictly to the verified TCP peer IP
+    // to prevent SSRF / arbitrary LAN/external redirect attacks.
+    let _ = &parsed.ip;
+    let resolved_ip = peer_addr.ip().to_string();
+
     let pin = parsed
         .pin
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(|| Some(expected_token.to_string()));
     let device_name = if parsed.device_name.trim().is_empty() {
         "Android Device".to_string()
     } else {
@@ -258,24 +257,25 @@ mod tests {
                 .await
                 .unwrap();
 
+        assert_eq!(info.token.len(), 64);
         assert!(info.payload_uri.starts_with("coherence://pair?hosts=127.0.0.1&port="));
         assert!(info.qr_svg.contains("<svg"));
 
-        // Wrong token should fail cleanly and leave listener open.
+        // Wrong or raw token (without HMAC proof) should fail cleanly and leave listener open.
         let mut bad_sock = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
         bad_sock
-            .write_all(b"{\"token\":\"wrong\",\"ip\":\"192.168.1.90\",\"port\":47470}\n")
+            .write_all(format!("{{\"token\":\"{}\",\"ip\":\"192.168.1.90\",\"port\":47470}}\n", info.token).as_bytes())
             .await
             .unwrap();
         let mut ack = String::new();
         BufReader::new(&mut bad_sock).read_line(&mut ack).await.unwrap();
         assert!(ack.contains("\"ok\":false"));
 
-        // Valid token with empty IP should resolve from peer address.
+        // Valid HMAC proof with spoofed IP must still resolve strictly to peer_addr IP.
         let mut good_sock = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
+        let proof = hmac_sha256_hex(info.token.as_bytes(), b"CHRC_PAIR_V1:47470");
         let payload = format!(
-            "{{\"token\":\"{}\",\"ip\":\"\",\"port\":47470,\"pin\":\"2468\",\"device_name\":\"Pixel 9\"}}\n",
-            info.token
+            "{{\"token\":\"{proof}\",\"ip\":\"198.51.100.42\",\"port\":47470,\"device_name\":\"Pixel 9\"}}\n"
         );
         good_sock.write_all(payload.as_bytes()).await.unwrap();
         let mut good_ack = String::new();
@@ -285,7 +285,7 @@ mod tests {
         let req = rx.recv().await.unwrap();
         assert_eq!(req.ip, "127.0.0.1");
         assert_eq!(req.port, 47470);
-        assert_eq!(req.pin.as_deref(), Some("2468"));
+        assert_eq!(req.pin.as_deref(), Some(info.token.as_str()));
         assert_eq!(req.device_name, "Pixel 9");
     }
 }

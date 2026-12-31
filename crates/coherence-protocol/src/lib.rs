@@ -160,6 +160,8 @@ pub struct HelloMessage {
     #[serde(default)]
     pub token: Option<String>,
     #[serde(default)]
+    pub nonce: Option<String>,
+    #[serde(default)]
     pub supported_resolutions: Vec<ResolutionOption>,
 }
 
@@ -390,6 +392,7 @@ mod tests {
             version: PROTOCOL_VERSION,
             device_name: "Pixel 8".into(),
             token: Some("ABC123".into()),
+            nonce: None,
             supported_resolutions: vec![ResolutionOption {
                 width: 1280,
                 height: 720,

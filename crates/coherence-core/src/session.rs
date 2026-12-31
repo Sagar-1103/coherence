@@ -113,18 +113,100 @@ async fn run_tcp_connection(
         .and_then(|p| p.read().ok().map(|g| *g))
         .unwrap_or_default();
     let mut quality_ctrl = QualityController::new(initial_policy);
-    let mut supported_resolutions: Vec<coherence_protocol::ResolutionOption> = Vec::new();
+    let mut supported_resolutions: Vec<coherence_protocol::ResolutionOption>;
     let mut queue_drops_in_tick: u32 = 0;
+
+    // 1. Await server challenge HelloMessage (nonce + capabilities) before responding.
+    let challenge_pkt = match tokio::time::timeout(Duration::from_secs(5), read_packet(&mut reader)).await {
+        Ok(Ok(pkt)) if pkt.header.msg_type == MessageType::Hello => pkt,
+        Ok(Ok(_)) => {
+            return (
+                SessionOutcome::Lost("Unexpected initial handshake packet".into()),
+                desired_stream,
+            );
+        }
+        Ok(Err(e)) => return (SessionOutcome::Lost(e.to_string()), desired_stream),
+        Err(_) => {
+            return (
+                SessionOutcome::Lost("Timed out waiting for mobile handshake challenge".into()),
+                desired_stream,
+            );
+        }
+    };
+    let challenge = match challenge_pkt.parse_json::<HelloMessage>() {
+        Ok(h) => h,
+        Err(e) => return (SessionOutcome::Lost(e.to_string()), desired_stream),
+    };
+    if challenge.token.as_deref() == Some("REJECTED") {
+        return (
+            SessionOutcome::Rejected("Incorrect Wi-Fi PIN on mobile device".into()),
+            None,
+        );
+    }
+    supported_resolutions = challenge.supported_resolutions.clone();
+    let initial_res_list = challenge.supported_resolutions;
+    let initial_device_name = challenge.device_name;
+    stats_tx.send_modify(|s| {
+        s.device_name = Some(initial_device_name);
+        s.supported_resolutions = initial_res_list;
+    });
+
+    // 2. Compute HMAC-SHA256 challenge-response proof when a shared secret and nonce exist
+    // so plaintext PINs or QR secrets never travel over the Wi-Fi link.
+    let outbound_token = match (token.as_ref(), challenge.nonce.as_deref()) {
+        (Some(secret), Some(nonce)) => Some(crate::security::hmac_sha256_hex(
+            secret.as_bytes(),
+            format!("CHRC_AUTH_V1:{nonce}").as_bytes(),
+        )),
+        (Some(secret), None) => Some(secret.clone()),
+        (None, _) => None,
+    };
 
     let hello = HelloMessage {
         version: PROTOCOL_VERSION,
         device_name: "Coherence Desktop".into(),
-        token: token.clone(),
+        token: outbound_token,
+        nonce: None,
         supported_resolutions: vec![],
     };
     if let Ok(pkt) = Packet::json(MessageType::Hello, now_us(), &hello) {
         if let Err(e) = write_packet(&mut writer, &pkt).await {
             return (SessionOutcome::Lost(e.to_string()), desired_stream);
+        }
+    }
+
+    // 3. Await auth verdict HelloMessage from mobile before marking Connected.
+    let verdict_pkt = match tokio::time::timeout(Duration::from_secs(5), read_packet(&mut reader)).await {
+        Ok(Ok(pkt)) if pkt.header.msg_type == MessageType::Hello => pkt,
+        Ok(Ok(_)) => {
+            return (
+                SessionOutcome::Lost("Unexpected auth verdict packet".into()),
+                desired_stream,
+            );
+        }
+        Ok(Err(e)) => return (SessionOutcome::Lost(e.to_string()), desired_stream),
+        Err(_) => {
+            return (
+                SessionOutcome::Lost("Timed out waiting for auth confirmation".into()),
+                desired_stream,
+            );
+        }
+    };
+    if let Ok(verdict) = verdict_pkt.parse_json::<HelloMessage>() {
+        if verdict.token.as_deref() == Some("REJECTED") {
+            return (
+                SessionOutcome::Rejected("Incorrect Wi-Fi PIN on mobile device".into()),
+                None,
+            );
+        }
+        if !verdict.supported_resolutions.is_empty() {
+            supported_resolutions = verdict.supported_resolutions.clone();
+            let res_list = verdict.supported_resolutions;
+            let dev_name = verdict.device_name;
+            stats_tx.send_modify(|s| {
+                s.device_name = Some(dev_name);
+                s.supported_resolutions = res_list;
+            });
         }
     }
 
@@ -729,18 +811,33 @@ mod tests {
 
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let hello = read_packet(&mut socket).await.unwrap();
-            assert_eq!(hello.header.msg_type, MessageType::Hello);
-
-            let srv_hello = HelloMessage {
+            let challenge = HelloMessage {
                 version: PROTOCOL_VERSION,
                 device_name: "Pixel Test".into(),
                 token: None,
+                nonce: Some("nonce-usb-1".into()),
                 supported_resolutions: vec![],
             };
             write_packet(
                 &mut socket,
-                &Packet::json(MessageType::Hello, 1, &srv_hello).unwrap(),
+                &Packet::json(MessageType::Hello, 1, &challenge).unwrap(),
+            )
+            .await
+            .unwrap();
+
+            let hello = read_packet(&mut socket).await.unwrap();
+            assert_eq!(hello.header.msg_type, MessageType::Hello);
+
+            let srv_ack = HelloMessage {
+                version: PROTOCOL_VERSION,
+                device_name: "Pixel Test".into(),
+                token: Some("ACCEPTED".into()),
+                nonce: None,
+                supported_resolutions: vec![],
+            };
+            write_packet(
+                &mut socket,
+                &Packet::json(MessageType::Hello, 2, &srv_ack).unwrap(),
             )
             .await
             .unwrap();
@@ -807,14 +904,33 @@ mod tests {
 
         tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let _hello = read_packet(&mut socket).await.unwrap();
+            let challenge = HelloMessage {
+                version: PROTOCOL_VERSION,
+                device_name: "Pixel Auth".into(),
+                token: None,
+                nonce: Some("auth-nonce-abc".into()),
+                supported_resolutions: vec![],
+            };
+            let _ = write_packet(
+                &mut socket,
+                &Packet::json(MessageType::Hello, 1, &challenge).unwrap(),
+            )
+            .await;
+
+            let client_hello = read_packet(&mut socket).await.unwrap();
+            let parsed = client_hello.parse_json::<HelloMessage>().unwrap();
+            // Client must send HMAC-SHA256 proof, never the raw PIN "0000".
+            let expected_hmac = crate::security::hmac_sha256_hex(b"0000", b"CHRC_AUTH_V1:auth-nonce-abc");
+            assert_eq!(parsed.token.as_deref(), Some(expected_hmac.as_str()));
+
             let rej = HelloMessage {
                 version: PROTOCOL_VERSION,
                 device_name: "Pixel Auth".into(),
                 token: Some("REJECTED".into()),
+                nonce: None,
                 supported_resolutions: vec![],
             };
-            let _ = write_packet(&mut socket, &Packet::json(MessageType::Hello, 1, &rej).unwrap()).await;
+            let _ = write_packet(&mut socket, &Packet::json(MessageType::Hello, 2, &rej).unwrap()).await;
             let _ = socket.shutdown().await;
             let _ = read_packet(&mut socket).await;
         });

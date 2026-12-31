@@ -81,6 +81,21 @@ pub async fn list_usb_devices() -> Result<Vec<AdbDevice>, CoreError> {
     Ok(devices)
 }
 
+/// Validates an ADB device serial (`adb -s <serial>`) against option injection and invalid characters.
+pub fn validate_adb_serial(serial: &str) -> Result<&str, CoreError> {
+    let trimmed = serial.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.starts_with('-') {
+        return Err(CoreError::Adb("invalid adb device serial".to_string()));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    {
+        return Err(CoreError::Adb("invalid adb device serial characters".to_string()));
+    }
+    Ok(trimmed)
+}
+
 /// Sets up `adb forward tcp:<local_port> tcp:<remote_port>`.
 pub async fn setup_adb_forward(
     serial: Option<&str>,
@@ -89,7 +104,8 @@ pub async fn setup_adb_forward(
 ) -> Result<(), CoreError> {
     let mut cmd = adb_cmd();
     if let Some(s) = serial {
-        cmd.args(["-s", s]);
+        let valid = validate_adb_serial(s)?;
+        cmd.args(["-s", valid]);
     }
     let output = cmd
         .args([
@@ -114,4 +130,25 @@ pub async fn remove_adb_forward(local_port: u16) {
         .args(["forward", "--remove", &format!("tcp:{local_port}")])
         .output()
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_adb_serial;
+
+    #[test]
+    fn adb_serial_validation_accepts_hardware_and_network_serials() {
+        assert_eq!(validate_adb_serial("R5CT123456A").unwrap(), "R5CT123456A");
+        assert_eq!(validate_adb_serial("emulator-5554").unwrap(), "emulator-5554");
+        assert_eq!(validate_adb_serial("192.168.1.50:5555").unwrap(), "192.168.1.50:5555");
+    }
+
+    #[test]
+    fn adb_serial_validation_rejects_option_injection_and_metachars() {
+        assert!(validate_adb_serial("").is_err());
+        assert!(validate_adb_serial("-H192.168.1.2").is_err());
+        assert!(validate_adb_serial("abc;calc.exe").is_err());
+        assert!(validate_adb_serial("abc def").is_err());
+        assert!(validate_adb_serial(&"a".repeat(129)).is_err());
+    }
 }

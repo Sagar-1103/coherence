@@ -7,6 +7,7 @@ pub mod discovery;
 pub mod frame_fx;
 pub mod pairing;
 pub mod quality;
+pub mod security;
 pub mod session;
 pub mod vcam;
 #[cfg(target_os = "linux")]

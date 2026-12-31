@@ -310,7 +310,7 @@ mod shm {
             let name_wide: Vec<u16> =
                 VCAM_SHM_V2_NAME.encode_utf16().chain(std::iter::once(0)).collect();
             let sddl_wide: Vec<u16> =
-                "D:(A;;GA;;;OW)(A;;GA;;;BA)(A;;GA;;;SY)(A;;GR;;;WD)(A;;GR;;;AC)\0"
+                "D:(A;;GA;;;OW)(A;;GA;;;BA)(A;;GA;;;SY)(A;;GR;;;LS)(A;;GR;;;AC)\0"
                     .encode_utf16()
                     .collect();
             let mut sd: *mut c_void = ptr::null_mut();
@@ -429,7 +429,7 @@ mod shm {
     impl ShmWriter {
         pub fn open_or_create() -> Option<Self> {
             let name_wide: Vec<u16> = VCAM_SHM_NAME.encode_utf16().chain(std::iter::once(0)).collect();
-            let sddl_wide: Vec<u16> = "D:(A;;GA;;;OW)(A;;GA;;;BA)(A;;GA;;;SY)(A;;GR;;;WD)(A;;GR;;;AC)\0"
+            let sddl_wide: Vec<u16> = "D:(A;;GA;;;OW)(A;;GA;;;BA)(A;;GA;;;SY)(A;;GR;;;LS)(A;;GR;;;AC)\0"
                 .encode_utf16()
                 .collect();
 
@@ -600,7 +600,7 @@ mod shm {
                 .chain(std::iter::once(0))
                 .collect();
             let sddl_wide: Vec<u16> =
-                "D:(A;;GA;;;OW)(A;;GA;;;BA)(A;;GA;;;SY)(A;;GA;;;WD)(A;;GA;;;AC)\0"
+                "D:(A;;GA;;;OW)(A;;GA;;;BA)(A;;GA;;;SY)(A;;GRGW;;;LS)(A;;GRGW;;;AC)\0"
                     .encode_utf16()
                     .collect();
 

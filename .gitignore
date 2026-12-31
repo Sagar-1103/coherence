@@ -2,6 +2,7 @@
 docs/
 .claude/
 .cursor/
+/.agents
 
 # Dependencies & package managers
 node_modules/

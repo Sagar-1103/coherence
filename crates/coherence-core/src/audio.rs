@@ -156,7 +156,7 @@ mod win_shm {
                 .chain(std::iter::once(0))
                 .collect();
             let sddl_wide: Vec<u16> =
-                "D:(A;;GA;;;OW)(A;;GA;;;BA)(A;;GA;;;SY)(A;;GR;;;WD)(A;;GR;;;AC)\0"
+                "D:(A;;GA;;;OW)(A;;GA;;;BA)(A;;GA;;;SY)\0"
                     .encode_utf16()
                     .collect();
             let mut sd: *mut c_void = ptr::null_mut();
