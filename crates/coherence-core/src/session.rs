@@ -5,6 +5,7 @@ use coherence_protocol::{
     read_packet, write_packet, ControlCommand, HelloMessage, MessageType, Packet,
     TelemetryMessage, VideoConfig, PROTOCOL_VERSION,
 };
+use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
@@ -51,6 +52,10 @@ pub async fn connect_stream(
             ))
         })??;
     stream.set_nodelay(true)?;
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(5))
+        .with_interval(Duration::from_secs(2));
+    let _ = SockRef::from(&stream).set_tcp_keepalive(&keepalive);
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<ControlCommand>(32);
     let (stop_tx, mut stop_rx) = watch::channel(false);
@@ -148,6 +153,7 @@ pub async fn connect_stream(
         let mut bytes_in_window: u64 = 0;
         let mut bitrate_window_start = Instant::now();
         let mut last_ping_sent: Option<Instant> = None;
+        let mut last_rx = Instant::now();
         let mut awaiting_idr = false;
 
         loop {
@@ -165,16 +171,22 @@ pub async fn connect_stream(
                     }
                 }
                 _ = ping_interval.tick() => {
+                    if last_rx.elapsed() > Duration::from_secs(14) {
+                        let _ = status_tx.send(ConnectionStatus::Error("Connection timed out".into()));
+                        return;
+                    }
                     if let Ok(ping_pkt) = Packet::new(MessageType::Ping, 0, now_us(), Vec::new()) {
                         last_ping_sent = Some(Instant::now());
                         if write_packet(&mut writer, &ping_pkt).await.is_err() {
-                            break;
+                            let _ = status_tx.send(ConnectionStatus::Error("Connection lost".into()));
+                            return;
                         }
                     }
                 }
                 res = read_packet(&mut reader) => {
                     match res {
                         Ok(pkt) => {
+                            last_rx = Instant::now();
                             match pkt.header.msg_type {
                                 MessageType::Hello => {
                                     if let Ok(remote_hello) = pkt.parse_json::<HelloMessage>() {

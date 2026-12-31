@@ -5,11 +5,17 @@ use std::time::Duration;
 use coherence_core::adb::{list_usb_devices as adb_list_devices, remove_adb_forward, setup_adb_forward, AdbDevice};
 use coherence_core::discovery::{discover_wifi_devices as core_discover_wifi, DiscoveredDevice};
 use coherence_core::session::{connect_stream, SessionHandle};
+use coherence_core::vcam::VcamSink;
 use coherence_core::{ConnectionStatus, DecodedFrame, StreamStats, TransportMode, VideoSink};
 use coherence_protocol::{ControlCommand, DEFAULT_PORT};
 use serde::Serialize;
+
+mod vcam_admin;
+use vcam_admin::VcamStatus;
 use tauri::ipc::Response;
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 
 #[derive(Clone, Serialize)]
 struct DesktopStateEvent {
@@ -31,15 +37,23 @@ struct ActiveSession {
 struct AppState {
     session: tokio::sync::Mutex<Option<ActiveSession>>,
     latest_frame: Arc<Mutex<LatestPreviewSlot>>,
+    vcam_mirror: Arc<AtomicBool>,
+    vcam: Arc<VcamSink>,
     preview_enabled: Arc<AtomicBool>,
+    window_visible: Arc<AtomicBool>,
 }
 
 impl Default for AppState {
     fn default() -> Self {
+        let vcam_mirror = Arc::new(AtomicBool::new(false));
+        let vcam = Arc::new(VcamSink::new(Arc::clone(&vcam_mirror)));
         Self {
             session: tokio::sync::Mutex::new(None),
             latest_frame: Arc::new(Mutex::new(LatestPreviewSlot::default())),
+            vcam_mirror,
+            vcam,
             preview_enabled: Arc::new(AtomicBool::new(true)),
+            window_visible: Arc::new(AtomicBool::new(true)),
         }
     }
 }
@@ -72,13 +86,14 @@ async fn stop_active_session(state: &AppState) {
             remove_adb_forward(port).await;
         }
     }
+    state.vcam.on_disconnected();
     if let Ok(mut slot) = state.latest_frame.lock() {
         slot.seq = slot.seq.wrapping_add(1);
         slot.frame = None;
     }
 }
 
-fn spawn_state_emitter(app: AppHandle, handle: &SessionHandle) {
+fn spawn_state_emitter(app: AppHandle, handle: &SessionHandle, vcam_mirror: Arc<AtomicBool>) {
     let mut stats_rx = handle.stats_rx.clone();
     let mut status_rx = handle.status_rx.clone();
     tauri::async_runtime::spawn(async move {
@@ -95,9 +110,10 @@ fn spawn_state_emitter(app: AppHandle, handle: &SessionHandle) {
             }
             let status = status_rx.borrow().clone();
             let stats = stats_rx.borrow().clone();
-            let is_idle = matches!(status, ConnectionStatus::Idle);
+            vcam_mirror.store(stats.mirror, Ordering::Relaxed);
+            let is_terminal = matches!(status, ConnectionStatus::Idle | ConnectionStatus::Error(_));
             let _ = app.emit("coherence://state", DesktopStateEvent { status, stats });
-            if is_idle {
+            if is_terminal {
                 break;
             }
         }
@@ -129,14 +145,23 @@ async fn connect_usb(
         .await
         .map_err(|e| e.to_string())?;
 
-    let sink: Arc<dyn VideoSink> = Arc::new(PreviewSlotSink {
+    let preview_sink: Arc<dyn VideoSink> = Arc::new(PreviewSlotSink {
         slot: Arc::clone(&state.latest_frame),
     });
+    let vcam_sink: Arc<dyn VideoSink> = Arc::clone(&state.vcam) as Arc<dyn VideoSink>;
+    let sinks = vec![preview_sink, vcam_sink];
 
     let addr = format!("127.0.0.1:{local_port}");
-    match connect_stream(addr, TransportMode::Usb, None, vec![sink]).await {
+    let connect_res = match connect_stream(addr.clone(), TransportMode::Usb, None, sinks.clone()).await {
+        Ok(handle) => Ok(handle),
+        Err(_) => {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            connect_stream(addr, TransportMode::Usb, None, sinks).await
+        }
+    };
+    match connect_res {
         Ok(handle) => {
-            spawn_state_emitter(app, &handle);
+            spawn_state_emitter(app, &handle, Arc::clone(&state.vcam_mirror));
             let mut guard = state.session.lock().await;
             *guard = Some(ActiveSession {
                 handle,
@@ -169,15 +194,16 @@ async fn connect_wifi(
         format!("{trimmed}:{DEFAULT_PORT}")
     };
 
-    let sink: Arc<dyn VideoSink> = Arc::new(PreviewSlotSink {
+    let preview_sink: Arc<dyn VideoSink> = Arc::new(PreviewSlotSink {
         slot: Arc::clone(&state.latest_frame),
     });
+    let vcam_sink: Arc<dyn VideoSink> = Arc::clone(&state.vcam) as Arc<dyn VideoSink>;
 
-    let handle = connect_stream(addr, TransportMode::Wifi, None, vec![sink])
+    let handle = connect_stream(addr, TransportMode::Wifi, None, vec![preview_sink, vcam_sink])
         .await
         .map_err(|e| e.to_string())?;
 
-    spawn_state_emitter(app, &handle);
+    spawn_state_emitter(app, &handle, Arc::clone(&state.vcam_mirror));
     let mut guard = state.session.lock().await;
     *guard = Some(ActiveSession {
         handle,
@@ -201,6 +227,9 @@ async fn disconnect(app: AppHandle, state: State<'_, AppState>) -> Result<(), St
 
 #[tauri::command]
 async fn send_control(state: State<'_, AppState>, cmd: ControlCommand) -> Result<(), String> {
+    if let ControlCommand::SetMirror { enabled } = cmd {
+        state.vcam_mirror.store(enabled, Ordering::Relaxed);
+    }
     let guard = state.session.lock().await;
     let Some(active) = guard.as_ref() else {
         return Err("No active stream session".into());
@@ -213,6 +242,25 @@ async fn send_control(state: State<'_, AppState>, cmd: ControlCommand) -> Result
 }
 
 #[tauri::command]
+fn get_vcam_status() -> VcamStatus {
+    vcam_admin::query_status()
+}
+
+#[tauri::command]
+async fn install_vcam() -> Result<VcamStatus, String> {
+    tokio::task::spawn_blocking(vcam_admin::install)
+        .await
+        .map_err(|e| format!("Virtual camera task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn uninstall_vcam() -> Result<VcamStatus, String> {
+    tokio::task::spawn_blocking(vcam_admin::uninstall)
+        .await
+        .map_err(|e| format!("Virtual camera task failed: {e}"))?
+}
+
+#[tauri::command]
 fn set_preview_enabled(state: State<'_, AppState>, enabled: bool) {
     state.preview_enabled.store(enabled, Ordering::Relaxed);
 }
@@ -222,7 +270,9 @@ fn set_preview_enabled(state: State<'_, AppState>, enabled: bool) {
 /// when a newer frame is available, or empty bytes if unchanged/paused. Prevents IPC queue lag.
 #[tauri::command]
 fn pull_preview_frame(state: State<'_, AppState>, after_seq: u64) -> Response {
-    if !state.preview_enabled.load(Ordering::Relaxed) {
+    if !state.preview_enabled.load(Ordering::Relaxed)
+        || !state.window_visible.load(Ordering::Relaxed)
+    {
         return Response::new(Vec::new());
     }
 
@@ -250,11 +300,83 @@ fn pull_preview_frame(state: State<'_, AppState>, after_seq: u64) -> Response {
     Response::new(packet)
 }
 
+fn show_main_window(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    state.window_visible.store(true, Ordering::Relaxed);
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::default())
+        .setup(|app| {
+            let show_item = MenuItem::with_id(app, "show", "Open Coherence", true, None::<&str>)?;
+            let disconnect_item = MenuItem::with_id(app, "disconnect", "Disconnect", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit Coherence", true, None::<&str>)?;
+            let sep = PredefinedMenuItem::separator(app)?;
+            let menu = Menu::with_items(app, &[&show_item, &disconnect_item, &sep, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("coherence-tray")
+                .tooltip("Coherence — Background Camera")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => show_main_window(app),
+                    "disconnect" => {
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let state = app_handle.state::<AppState>();
+                            stop_active_session(&state).await;
+                            let _ = app_handle.emit(
+                                "coherence://state",
+                                DesktopStateEvent {
+                                    status: ConnectionStatus::Idle,
+                                    stats: StreamStats::default(),
+                                },
+                            );
+                        });
+                    }
+                    "quit" => {
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let state = app_handle.state::<AppState>();
+                            stop_active_session(&state).await;
+                            app_handle.exit(0);
+                        });
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main_window(tray.app_handle());
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            tray_builder.build(app)?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let state = window.state::<AppState>();
+                state.window_visible.store(false, Ordering::Relaxed);
+                let _ = window.hide();
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             list_usb_devices,
             discover_wifi_devices,
@@ -264,6 +386,9 @@ pub fn run() {
             send_control,
             set_preview_enabled,
             pull_preview_frame,
+            get_vcam_status,
+            install_vcam,
+            uninstall_vcam,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

@@ -64,6 +64,16 @@ interface DesktopStateEvent {
   stats: StreamStats;
 }
 
+interface VcamStatus {
+  supported: boolean;
+  registered: boolean;
+  needs_update: boolean;
+  needs_browser_restart: boolean;
+  device_name: string;
+  dll_path: string | null;
+  message: string;
+}
+
 function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
@@ -98,6 +108,9 @@ function App() {
   const [connectingWifiAddress, setConnectingWifiAddress] = useState<string | null>(null);
   const [quality, setQuality] = useState<QualityPreset>("smooth");
   const [mirror, setMirror] = useState(false);
+  const [vcamStatus, setVcamStatus] = useState<VcamStatus | null>(null);
+  const [vcamBusy, setVcamBusy] = useState(false);
+  const [vcamNotice, setVcamNotice] = useState<string | null>(null);
   const wifiScanInFlightRef = useRef(false);
   const wifiAddressEditedRef = useRef(false);
 
@@ -118,17 +131,20 @@ function App() {
       }
     });
 
-    const onVisibility = () => {
+    const syncPreviewState = () => {
       void invoke("set_preview_enabled", {
         enabled: !document.hidden && previewVisible,
       });
     };
-    document.addEventListener("visibilitychange", onVisibility);
+    document.addEventListener("visibilitychange", syncPreviewState);
+    window.addEventListener("focus", syncPreviewState);
 
     void refreshUsb();
+    void refreshVcamStatus();
 
     return () => {
-      document.removeEventListener("visibilitychange", onVisibility);
+      document.removeEventListener("visibilitychange", syncPreviewState);
+      window.removeEventListener("focus", syncPreviewState);
       void unlistenPromise.then((unlisten) => unlisten());
     };
   }, [previewVisible]);
@@ -290,6 +306,35 @@ function App() {
     });
   }
 
+  async function refreshVcamStatus() {
+    if (!isTauriRuntime()) return;
+    try {
+      const next = await invoke<VcamStatus>("get_vcam_status");
+      setVcamStatus(next);
+    } catch {
+      // Ignore outside Windows / older shells.
+    }
+  }
+
+  async function handleInstallVcam() {
+    if (!isTauriRuntime() || vcamBusy) return;
+    setVcamBusy(true);
+    setActionError(null);
+    setVcamNotice(null);
+    try {
+      const next = await invoke<VcamStatus>("install_vcam");
+      setVcamStatus(next);
+      if (next.needs_browser_restart) {
+        setVcamNotice(next.message);
+      }
+    } catch (e) {
+      setActionError(String(e));
+      void refreshVcamStatus();
+    } finally {
+      setVcamBusy(false);
+    }
+  }
+
   async function handleTogglePreview() {
     const next = !previewVisible;
     setPreviewVisible(next);
@@ -313,6 +358,23 @@ function App() {
         </div>
 
         <div className="topbar-right">
+          {vcamStatus?.supported && (!vcamStatus.registered || vcamStatus.needs_update) && (
+            <button
+              type="button"
+              className="btn topbar-vcam-btn"
+              onClick={() => void handleInstallVcam()}
+              disabled={vcamBusy}
+              title={vcamStatus.message}
+            >
+              <span>
+                {vcamBusy
+                  ? "Updating…"
+                  : vcamStatus.registered
+                    ? "Update Virtual Camera"
+                    : "Enable Virtual Camera"}
+              </span>
+            </button>
+          )}
           {isStreaming && (
             <button
               type="button"
@@ -407,11 +469,15 @@ function App() {
                     : "No phone connected"}
               </p>
               <p className="stage-sub">
-                {readyUsb
-                  ? "Ready to pair over USB. Click Connect USB below."
-                  : unauthorizedUsb
-                    ? "Accept the USB debugging prompt on your phone."
-                    : "Plug in an Android phone with USB debugging enabled, or switch to Wi-Fi."}
+                {vcamNotice
+                  ? vcamNotice
+                  : vcamStatus?.supported && (!vcamStatus.registered || vcamStatus.needs_update)
+                    ? vcamStatus.message
+                    : readyUsb
+                      ? "Ready to pair over USB. Click Connect USB below."
+                      : unauthorizedUsb
+                        ? "Accept the USB debugging prompt on your phone."
+                        : "Plug in an Android phone with USB debugging enabled, or switch to Wi-Fi."}
               </p>
             </div>
           ) : isConnected && !isStreaming ? (

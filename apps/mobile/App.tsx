@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { StatusBar } from "expo-status-bar";
 import {
   Animated,
+  AppState,
   Easing,
   Image,
   PermissionsAndroid,
@@ -165,20 +166,26 @@ export default function App() {
     fps: 30,
     bitrate: 2_500_000,
   });
-  const [status, setStatus] = useState<StreamStatus>({
-    state: "idle",
-    port: 47470,
-    width: 1280,
-    height: 720,
-    fps: 30,
-    bitrate: 2_500_000,
-    activeLens: "back",
-    mirror: false,
-    rotationOffset: 0,
-    localIp: CoherenceStream?.getLocalIpAddress() ?? null,
+  const [status, setStatus] = useState<StreamStatus>(() => {
+    const existing = CoherenceStream?.getStatus();
+    if (existing) return existing;
+    return {
+      state: "idle",
+      port: 47470,
+      width: 1280,
+      height: 720,
+      fps: 30,
+      bitrate: 2_500_000,
+      activeLens: "back",
+      mirror: false,
+      rotationOffset: 0,
+      localIp: CoherenceStream?.getLocalIpAddress() ?? null,
+    };
   });
-  const [mirror, setMirror] = useState(false);
-  const [rotationOffset, setRotationOffset] = useState(0);
+  const [mirror, setMirror] = useState(() => CoherenceStream?.getStatus()?.mirror ?? false);
+  const [rotationOffset, setRotationOffset] = useState(
+    () => CoherenceStream?.getStatus()?.rotationOffset ?? 0
+  );
   const [torchOn, setTorchOn] = useState(false);
   const [dimmed, setDimmed] = useState(false);
   const [permissionError, setPermissionError] = useState<string | null>(null);
@@ -199,6 +206,28 @@ export default function App() {
     });
   }, []);
 
+  const applyNativeStatus = useCallback((next: StreamStatus) => {
+    setStatus(next);
+    if (typeof next.mirror === "boolean") {
+      setMirror(next.mirror);
+    }
+    if (typeof next.rotationOffset === "number") {
+      setRotationOffset(next.rotationOffset);
+    }
+    if (next.width > 0 && next.height > 0 && next.fps > 0) {
+      setVideoConfig((prev) => ({
+        width: next.width,
+        height: next.height,
+        fps: next.fps,
+        bitrate: next.bitrate ?? prev.bitrate,
+      }));
+    }
+    if (next.state !== "streaming") {
+      setTorchOn(false);
+      setDimmed(false);
+    }
+  }, []);
+
   useEffect(() => {
     refreshInsets();
     const raf = requestAnimationFrame(refreshInsets);
@@ -208,27 +237,19 @@ export default function App() {
       return () => cancelAnimationFrame(raf);
     }
 
-    const statusSub = stream.addListener("onStatusChange", (next) => {
-      setStatus(next);
-      if (typeof next.mirror === "boolean") {
-        setMirror(next.mirror);
+    const requestNotificationPerm = async () => {
+      if (Platform.OS === "android" && Number(Platform.Version) >= 33) {
+        try {
+          await PermissionsAndroid.request(
+            PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS
+          );
+        } catch {
+          // Foreground service remains active even if notification shade permission is declined.
+        }
       }
-      if (typeof next.rotationOffset === "number") {
-        setRotationOffset(next.rotationOffset);
-      }
-      if (next.width > 0 && next.height > 0 && next.fps > 0) {
-        setVideoConfig((prev) => ({
-          width: next.width,
-          height: next.height,
-          fps: next.fps,
-          bitrate: next.bitrate ?? prev.bitrate,
-        }));
-      }
-      if (next.state !== "streaming") {
-        setTorchOn(false);
-        setDimmed(false);
-      }
-    });
+    };
+
+    const statusSub = stream.addListener("onStatusChange", applyNativeStatus);
 
     const permSub = stream.addListener(
       "onPermissionRequired",
@@ -253,15 +274,27 @@ export default function App() {
       }
     );
 
-    void stream.startListening(47470);
+    const appStateSub = AppState.addEventListener("change", (nextState) => {
+      if (nextState === "active") {
+        refreshInsets();
+        applyNativeStatus(stream.getStatus());
+      }
+    });
+
+    const current = stream.getStatus();
+    if (current.state === "idle") {
+      void requestNotificationPerm().then(() => stream.startListening(47470));
+    } else {
+      applyNativeStatus(current);
+    }
 
     return () => {
       cancelAnimationFrame(raf);
       statusSub.remove();
       permSub.remove();
-      void stream.stopListening();
+      appStateSub.remove();
     };
-  }, [refreshInsets]);
+  }, [applyNativeStatus, refreshInsets]);
 
   const tabSegmentWidth = tabTrackWidth > 6 ? (tabTrackWidth - 6) / 2 : 0;
 

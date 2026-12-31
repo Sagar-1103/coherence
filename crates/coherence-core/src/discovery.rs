@@ -88,7 +88,13 @@ async fn collect_probe_interfaces() -> Vec<(Option<Ipv4Addr>, Vec<Ipv4Addr>)> {
 
     for (local_ip, bcast) in collect_windows_interfaces().await {
         if seen_locals.insert(local_ip) {
-            result.push((Some(local_ip), vec![bcast, Ipv4Addr::BROADCAST]));
+            let slash24 = compute_broadcast(local_ip, Ipv4Addr::new(255, 255, 255, 0));
+            let mut targets = vec![bcast];
+            if slash24 != bcast {
+                targets.push(slash24);
+            }
+            targets.push(Ipv4Addr::BROADCAST);
+            result.push((Some(local_ip), targets));
         }
     }
 
@@ -174,10 +180,10 @@ async fn discover_wifi_devices_internal(
         let targets = probe.targets;
         let sock = probe.socket;
         let handle = tokio::spawn(async move {
-            let mut reburst_timer = tokio::time::interval(Duration::from_millis(220));
+            let mut reburst_timer = tokio::time::interval(Duration::from_millis(175));
             // Skip immediate first tick since we already transmitted at t=0.
             reburst_timer.tick().await;
-            let mut rebursts_left = 2usize;
+            let mut rebursts_left = 3usize;
             let mut buf = [0u8; 2048];
             loop {
                 tokio::select! {

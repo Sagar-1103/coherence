@@ -2,6 +2,7 @@ pub mod adb;
 pub mod decoder;
 pub mod discovery;
 pub mod session;
+pub mod vcam;
 
 pub use discovery::{discover_wifi_devices, DiscoveredDevice};
 

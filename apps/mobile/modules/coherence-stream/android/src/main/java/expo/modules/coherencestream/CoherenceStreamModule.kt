@@ -19,17 +19,14 @@ class StreamOptions : Record {
 }
 
 class CoherenceStreamModule : Module() {
-  private var streamer: CoherenceStreamer? = null
-
   private fun ensureStreamer(): CoherenceStreamer {
-    val existing = streamer
-    if (existing != null) return existing
     val ctx = appContext.reactContext ?: throw IllegalStateException("React context unavailable")
-    return CoherenceStreamer(
-      context = ctx,
-      onStatus = { status -> sendEvent("onStatusChange", status) },
-      onPermissionRequired = { req -> sendEvent("onPermissionRequired", req) }
-    ).also { streamer = it }
+    return StreamerRegistry.getOrCreate(ctx).also { instance ->
+      instance.setCallbacks(
+        statusListener = { status -> sendEvent("onStatusChange", status) },
+        permissionListener = { req -> sendEvent("onPermissionRequired", req) }
+      )
+    }
   }
 
   override fun definition() = ModuleDefinition {
@@ -42,11 +39,11 @@ class CoherenceStreamModule : Module() {
     }
 
     AsyncFunction("stopListening") {
-      streamer?.stopListening()
+      StreamerRegistry.active?.stopListening()
     }
 
     AsyncFunction("disconnectClient") {
-      streamer?.disconnectClient()
+      StreamerRegistry.active?.disconnectClient()
     }
 
     AsyncFunction("startStream") { options: StreamOptions? ->
@@ -61,15 +58,15 @@ class CoherenceStreamModule : Module() {
     }
 
     AsyncFunction("stopStream") {
-      streamer?.stopStream()
+      StreamerRegistry.active?.stopStream()
     }
 
     AsyncFunction("switchCamera") { facing: String? ->
-      streamer?.switchCamera(facing)
+      ensureStreamer().switchCamera(facing)
     }
 
     AsyncFunction("setTorch") { enabled: Boolean ->
-      streamer?.setTorch(enabled)
+      StreamerRegistry.active?.setTorch(enabled)
     }
 
     AsyncFunction("setMirror") { enabled: Boolean ->
@@ -81,7 +78,7 @@ class CoherenceStreamModule : Module() {
     }
 
     AsyncFunction("requestIdr") {
-      streamer?.requestIdr()
+      StreamerRegistry.active?.requestIdr()
     }
 
     AsyncFunction("setQuality") { options: StreamOptions? ->
@@ -92,6 +89,10 @@ class CoherenceStreamModule : Module() {
         fps = opts.fps,
         bitrateBps = opts.bitrate
       )
+    }
+
+    Function("getStatus") {
+      ensureStreamer().currentStatusMap()
     }
 
     Function("getLocalIpAddress") {
@@ -140,14 +141,14 @@ class CoherenceStreamModule : Module() {
     }
 
     OnDestroy {
-      streamer?.stopListening()
-      streamer = null
+      // Keep background listener/streaming alive across Activity recreation; only detach JS callbacks.
+      StreamerRegistry.active?.clearCallbacks()
     }
 
     View(CoherencePreviewView::class) {
       Prop("active") { view: CoherencePreviewView, _active: Boolean ->
         view.onSurfaceAvailable = { surface ->
-          streamer?.setPreviewSurface(surface)
+          StreamerRegistry.active?.setPreviewSurface(surface)
         }
       }
       Prop("mirrored") { view: CoherencePreviewView, mirrored: Boolean? ->

@@ -46,6 +46,7 @@ interface CoherenceStreamNativeModule {
   setRotationOffset(degrees: number): Promise<void>;
   requestIdr(): Promise<void>;
   setQuality(options?: StreamOptions): Promise<void>;
+  getStatus(): StreamStatus;
   getLocalIpAddress(): string | null;
   getSystemInsets(): { top: number; bottom: number };
   addListener(eventName: "onStatusChange", listener: (status: StreamStatus) => void): { remove: () => void };
