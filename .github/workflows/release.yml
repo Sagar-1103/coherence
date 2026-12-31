@@ -1,0 +1,113 @@
+name: Release Build
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  desktop-windows:
+    name: Windows Desktop (Tauri + VCam)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-desktop
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run Rust security & core tests
+        run: |
+          cargo test -p coherence-protocol -p coherence-core
+          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+      - name: Typecheck workspace
+        run: pnpm typecheck
+
+      - name: Build Windows NSIS & MSI installers
+        run: pnpm desktop:build
+
+      - name: Collect Windows artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          Get-ChildItem apps/desktop/src-tauri/target/release/bundle/nsis/*.exe | Copy-Item -Destination dist-release/
+          Get-ChildItem apps/desktop/src-tauri/target/release/bundle/msi/*.msi | Copy-Item -Destination dist-release/
+          Get-ChildItem dist-release/* | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Set-Content -Path dist-release/windows-checksums.sha256
+
+      - name: Upload Windows artifacts to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist-release/*
+          generate_release_notes: true
+
+  mobile-android-eas:
+    name: Android APK (EAS Cloud)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Expo & EAS CLI
+        uses: expo/expo-github-action@v8
+        with:
+          eas-version: latest
+          token: ${{ secrets.EXPO_TOKEN }}
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck workspace
+        run: pnpm typecheck
+
+      - name: Build standalone Android APK via EAS
+        working-directory: apps/mobile
+        run: |
+          eas build --platform android --profile production --non-interactive --wait --json > eas-build.json
+          APK_URL=$(node -e "const d = JSON.parse(require('fs').readFileSync('eas-build.json','utf8')); const item = Array.isArray(d) ? d[0] : d; console.log(item?.artifacts?.buildUrl || '');")
+          test -n "$APK_URL"
+          mkdir -p ../../dist-release-android
+          TAG_NAME="${GITHUB_REF_NAME:-production}"
+          curl -fsSL "$APK_URL" -o "../../dist-release-android/coherence-android-${TAG_NAME}.apk"
+          sha256sum "../../dist-release-android/coherence-android-${TAG_NAME}.apk" > "../../dist-release-android/android-checksums.sha256"
+
+      - name: Upload Android APK to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist-release-android/*
+          generate_release_notes: true

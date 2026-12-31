@@ -17,6 +17,12 @@
   "scripts": {
     "start": "expo start",
     "android": "expo run:android",
+    "android:release": "expo run:android --variant release",
+    "prebuild:android": "expo prebuild --clean --platform android",
+    "eas:dev": "pnpm dlx eas-cli build --platform android --profile development",
+    "eas:preview": "pnpm dlx eas-cli build --platform android --profile preview",
+    "eas:prod": "pnpm dlx eas-cli build --platform android --profile production",
+    "eas:submit:prod": "pnpm dlx eas-cli submit --platform android --latest",
     "ios": "expo run:ios",
     "web": "expo start --web",
     "typecheck": "tsc --noEmit"

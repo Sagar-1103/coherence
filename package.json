@@ -8,6 +8,12 @@
     "desktop:build": "pnpm --filter @coherence/desktop tauri build",
     "mobile:start": "pnpm --filter @coherence/mobile start",
     "mobile:android": "pnpm --filter @coherence/mobile android",
+    "mobile:prebuild": "pnpm --filter @coherence/mobile prebuild:android",
+    "deploy:mobile:dev": "pnpm --filter @coherence/mobile eas:dev",
+    "deploy:mobile:preview": "pnpm --filter @coherence/mobile eas:preview",
+    "deploy:mobile:prod": "pnpm --filter @coherence/mobile eas:prod",
+    "deploy:desktop": "pnpm typecheck && pnpm desktop:build",
+    "deploy:all:preview": "pnpm typecheck && pnpm desktop:build && pnpm deploy:mobile:preview",
     "typecheck": "pnpm -r --if-present typecheck"
   },
   "pnpm": {
