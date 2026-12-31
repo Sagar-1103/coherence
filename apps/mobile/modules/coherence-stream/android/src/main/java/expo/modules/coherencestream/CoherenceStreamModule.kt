@@ -77,6 +77,26 @@ class CoherenceStreamModule : Module() {
       ensureStreamer().setRotationOffset(degrees)
     }
 
+    AsyncFunction("setOrientationLock") { mode: String ->
+      ensureStreamer().setOrientationLock(mode)
+    }
+
+    AsyncFunction("setZoom") { ratio: Float ->
+      ensureStreamer().setZoom(ratio)
+    }
+
+    AsyncFunction("setExposure") { ev: Int ->
+      ensureStreamer().setExposure(ev)
+    }
+
+    AsyncFunction("triggerFocus") {
+      ensureStreamer().triggerFocus()
+    }
+
+    AsyncFunction("setAuthPin") { pin: String? ->
+      ensureStreamer().setAuthPin(pin)
+    }
+
     AsyncFunction("requestIdr") {
       StreamerRegistry.active?.requestIdr()
     }
@@ -146,9 +166,12 @@ class CoherenceStreamModule : Module() {
     }
 
     View(CoherencePreviewView::class) {
-      Prop("active") { view: CoherencePreviewView, _active: Boolean ->
+      Prop("active") { view: CoherencePreviewView, active: Boolean? ->
         view.onSurfaceAvailable = { surface ->
-          StreamerRegistry.active?.setPreviewSurface(surface)
+          StreamerRegistry.active?.setPreviewSurface(if (active != false) surface else null)
+        }
+        if (active == false) {
+          StreamerRegistry.active?.setPreviewSurface(null)
         }
       }
       Prop("mirrored") { view: CoherencePreviewView, mirrored: Boolean? ->

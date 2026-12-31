@@ -467,14 +467,82 @@ inline void GenerateStandbyI420(std::vector<uint8_t>& outI420, int w, int h, uin
     }
 }
 
-// Scales & aspect-fits source I420 into negotiated dst I420 (preserving aspect ratio with dark pillars).
+struct AspectFitCache {
+    int sw = 0;
+    int sh = 0;
+    int dw = 0;
+    int dh = 0;
+    int fitW = 0;
+    int fitH = 0;
+    int ox = 0;
+    int oy = 0;
+    std::vector<int> yX0;
+    std::vector<uint8_t> yWX;
+    std::vector<int> yY0;
+    std::vector<uint8_t> yWY;
+    std::vector<int> uvX;
+    std::vector<int> uvY;
+
+    void Ensure(int inSw, int inSh, int inDw, int inDh) {
+        if (sw == inSw && sh == inSh && dw == inDw && dh == inDh) return;
+        sw = inSw;
+        sh = inSh;
+        dw = inDw;
+        dh = inDh;
+
+        fitW = dw;
+        fitH = (sh * dw) / sw;
+        if (fitH > dh) {
+            fitH = dh;
+            fitW = (sw * dh) / sh;
+        }
+        fitW &= ~1;
+        fitH &= ~1;
+        ox = ((dw - fitW) / 2) & ~1;
+        oy = ((dh - fitH) / 2) & ~1;
+
+        if (fitW < 2 || fitH < 2) return;
+
+        yX0.resize(static_cast<size_t>(fitW));
+        yWX.resize(static_cast<size_t>(fitW));
+        for (int x = 0; x < fitW; ++x) {
+            const int fp = (x * (sw - 1) * 256) / std::max(1, fitW - 1);
+            yX0[static_cast<size_t>(x)] = fp >> 8;
+            yWX[static_cast<size_t>(x)] = static_cast<uint8_t>(fp & 255);
+        }
+
+        yY0.resize(static_cast<size_t>(fitH));
+        yWY.resize(static_cast<size_t>(fitH));
+        for (int y = 0; y < fitH; ++y) {
+            const int fp = (y * (sh - 1) * 256) / std::max(1, fitH - 1);
+            yY0[static_cast<size_t>(y)] = fp >> 8;
+            yWY[static_cast<size_t>(y)] = static_cast<uint8_t>(fp & 255);
+        }
+
+        const int fitUvW = fitW / 2;
+        const int fitUvH = fitH / 2;
+        const int srcUvW = sw / 2;
+        const int srcUvH = sh / 2;
+        uvX.resize(static_cast<size_t>(fitUvW));
+        for (int x = 0; x < fitUvW; ++x) {
+            uvX[static_cast<size_t>(x)] = (x * srcUvW) / fitUvW;
+        }
+        uvY.resize(static_cast<size_t>(fitUvH));
+        for (int y = 0; y < fitUvH; ++y) {
+            uvY[static_cast<size_t>(y)] = (y * srcUvH) / fitUvH;
+        }
+    }
+};
+
+// Scales & aspect-fits source I420 into negotiated dst I420 using cached fixed-point bilinear luma.
 inline void AspectFitI420(
     const uint8_t* src,
     int sw,
     int sh,
     std::vector<uint8_t>& scratchI420,
     int dw,
-    int dh
+    int dh,
+    AspectFitCache& cache
 ) {
     const size_t dstYSize = static_cast<size_t>(dw) * static_cast<size_t>(dh);
     const size_t dstUvSize = dstYSize / 4;
@@ -485,6 +553,9 @@ inline void AspectFitI420(
         return;
     }
 
+    cache.Ensure(sw, sh, dw, dh);
+    if (cache.fitW < 2 || cache.fitH < 2) return;
+
     uint8_t* dstY = scratchI420.data();
     uint8_t* dstU = dstY + dstYSize;
     uint8_t* dstV = dstU + dstUvSize;
@@ -493,53 +564,45 @@ inline void AspectFitI420(
     std::memset(dstU, 128, dstUvSize);
     std::memset(dstV, 128, dstUvSize);
 
-    // Compute centered aspect-fit viewport with even dimensions.
-    int fitW = dw;
-    int fitH = (sh * dw) / sw;
-    if (fitH > dh) {
-        fitH = dh;
-        fitW = (sw * dh) / sh;
-    }
-    fitW &= ~1;
-    fitH &= ~1;
-    if (fitW < 2 || fitH < 2) return;
-
-    const int ox = ((dw - fitW) / 2) & ~1;
-    const int oy = ((dh - fitH) / 2) & ~1;
-
     const uint8_t* srcY = src;
     const uint8_t* srcU = srcY + static_cast<size_t>(sw) * sh;
     const uint8_t* srcV = srcU + (static_cast<size_t>(sw) * sh) / 4;
 
-    std::vector<int> xMap(static_cast<size_t>(fitW));
-    for (int x = 0; x < fitW; ++x) {
-        xMap[static_cast<size_t>(x)] = (x * sw) / fitW;
-    }
+    for (int y = 0; y < cache.fitH; ++y) {
+        const int sy0 = cache.yY0[static_cast<size_t>(y)];
+        const int sy1 = std::min(sy0 + 1, sh - 1);
+        const int wy = cache.yWY[static_cast<size_t>(y)];
+        const int iwy = 256 - wy;
+        const uint8_t* row0 = srcY + static_cast<size_t>(sy0) * sw;
+        const uint8_t* row1 = srcY + static_cast<size_t>(sy1) * sw;
+        uint8_t* dRow = dstY + static_cast<size_t>(cache.oy + y) * dw + cache.ox;
 
-    for (int y = 0; y < fitH; ++y) {
-        const int sy = (y * sh) / fitH;
-        const uint8_t* sRow = srcY + static_cast<size_t>(sy) * sw;
-        uint8_t* dRow = dstY + static_cast<size_t>(oy + y) * dw + ox;
-        for (int x = 0; x < fitW; ++x) {
-            dRow[x] = sRow[xMap[static_cast<size_t>(x)]];
+        for (int x = 0; x < cache.fitW; ++x) {
+            const int sx0 = cache.yX0[static_cast<size_t>(x)];
+            const int sx1 = std::min(sx0 + 1, sw - 1);
+            const int wx = cache.yWX[static_cast<size_t>(x)];
+            const int iwx = 256 - wx;
+            const int top = row0[sx0] * iwx + row0[sx1] * wx;
+            const int bot = row1[sx0] * iwx + row1[sx1] * wx;
+            dRow[x] = static_cast<uint8_t>((top * iwy + bot * wy + 32768) >> 16);
         }
     }
 
     const int srcUvW = sw / 2;
     const int dstUvW = dw / 2;
-    const int fitUvW = fitW / 2;
-    const int fitUvH = fitH / 2;
-    const int oxUv = ox / 2;
-    const int oyUv = oy / 2;
+    const int fitUvW = cache.fitW / 2;
+    const int fitUvH = cache.fitH / 2;
+    const int oxUv = cache.ox / 2;
+    const int oyUv = cache.oy / 2;
 
     for (int y = 0; y < fitUvH; ++y) {
-        const int sy = (y * (sh / 2)) / fitUvH;
+        const int sy = cache.uvY[static_cast<size_t>(y)];
         const uint8_t* suRow = srcU + static_cast<size_t>(sy) * srcUvW;
         const uint8_t* svRow = srcV + static_cast<size_t>(sy) * srcUvW;
         uint8_t* duRow = dstU + static_cast<size_t>(oyUv + y) * dstUvW + oxUv;
         uint8_t* dvRow = dstV + static_cast<size_t>(oyUv + y) * dstUvW + oxUv;
         for (int x = 0; x < fitUvW; ++x) {
-            const int sx = (x * srcUvW) / fitUvW;
+            const int sx = cache.uvX[static_cast<size_t>(x)];
             duRow[x] = suRow[sx];
             dvRow[x] = svRow[sx];
         }
@@ -612,9 +675,10 @@ inline void ConvertI420ToOutput(
                 const int c = static_cast<int>(yRow[x]) - 16;
                 const int d = static_cast<int>(uRow[x / 2]) - 128;
                 const int e = static_cast<int>(vRow[x / 2]) - 128;
-                const int r = std::clamp((298 * c + 409 * e + 128) >> 8, 0, 255);
-                const int g = std::clamp((298 * c - 100 * d - 208 * e + 128) >> 8, 0, 255);
-                const int b = std::clamp((298 * c + 516 * d + 128) >> 8, 0, 255);
+                // BT.709 limited-range YUV -> RGB32 matching Android HD encoder colorimetry.
+                const int r = std::clamp((298 * c + 459 * e + 128) >> 8, 0, 255);
+                const int g = std::clamp((298 * c - 55 * d - 136 * e + 128) >> 8, 0, 255);
+                const int b = std::clamp((298 * c + 541 * d + 128) >> 8, 0, 255);
                 dRow[x * 4 + 0] = static_cast<uint8_t>(b);
                 dRow[x * 4 + 1] = static_cast<uint8_t>(g);
                 dRow[x * 4 + 2] = static_cast<uint8_t>(r);
@@ -1339,6 +1403,7 @@ void CoherenceVcamPin::PushWorker() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
     ShmReader reader;
+    AspectFitCache fitCache;
     std::vector<uint8_t> rawI420;
     std::vector<uint8_t> fitI420;
     std::vector<uint8_t> standbyI420;
@@ -1349,6 +1414,9 @@ void CoherenceVcamPin::PushWorker() {
     bool hasLiveFit = false;
     int fitTargetW = 0;
     int fitTargetH = 0;
+    int standbyW = 0;
+    int standbyH = 0;
+    int standbyPulseBucket = -1;
 
     while (m_streaming.load()) {
         if (m_filter && m_filter->CurrentState() == State_Running && m_allocator && m_inputPin) {
@@ -1366,7 +1434,7 @@ void CoherenceVcamPin::PushWorker() {
                 const uint8_t* srcPtr = nullptr;
                 const ShmReadResult readRes = reader.ReadLatestI420(rawI420, sw, sh);
                 if (readRes == ShmReadResult::NewFrame) {
-                    AspectFitI420(rawI420.data(), sw, sh, fitI420, m_width, m_height);
+                    AspectFitI420(rawI420.data(), sw, sh, fitI420, m_width, m_height, fitCache);
                     hasLiveFit = true;
                     fitTargetW = m_width;
                     fitTargetH = m_height;
@@ -1376,7 +1444,13 @@ void CoherenceVcamPin::PushWorker() {
                     srcPtr = fitI420.data();
                 } else {
                     hasLiveFit = false;
-                    GenerateStandbyI420(standbyI420, m_width, m_height, frameIdx);
+                    const int pulseBucket = static_cast<int>((frameIdx / 5) % 24 < 12 ? 0 : 1);
+                    if (standbyW != m_width || standbyH != m_height || standbyPulseBucket != pulseBucket) {
+                        GenerateStandbyI420(standbyI420, m_width, m_height, frameIdx);
+                        standbyW = m_width;
+                        standbyH = m_height;
+                        standbyPulseBucket = pulseBucket;
+                    }
                     srcPtr = standbyI420.data();
                 }
 

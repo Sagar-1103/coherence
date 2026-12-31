@@ -1,6 +1,7 @@
 use crate::{DecodedFrame, VideoSink};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 
 pub const VCAM_SHM_NAME: &str = "Local\\CoherenceVcamFrameV2";
 const SHM_MAGIC: u32 = 0x43485632; // "CHV2"
@@ -60,18 +61,33 @@ fn transform_plane(
             }
         }
         (90, false) => {
-            for y in 0..sw {
-                let drow = &mut dst[y * sh..(y + 1) * sh];
-                for x in 0..sh {
-                    drow[x] = src[(sh - 1 - x) * sw + y];
+            // Cache-blocked 16x16 transpose to keep L1 reads/writes sequential on 1080p planes.
+            const TILE: usize = 16;
+            for y0 in (0..sw).step_by(TILE) {
+                let y1 = (y0 + TILE).min(sw);
+                for x0 in (0..sh).step_by(TILE) {
+                    let x1 = (x0 + TILE).min(sh);
+                    for y in y0..y1 {
+                        let drow = &mut dst[y * sh..(y + 1) * sh];
+                        for x in x0..x1 {
+                            drow[x] = src[(sh - 1 - x) * sw + y];
+                        }
+                    }
                 }
             }
         }
         (90, true) => {
-            for y in 0..sw {
-                let drow = &mut dst[y * sh..(y + 1) * sh];
-                for x in 0..sh {
-                    drow[x] = src[x * sw + y];
+            const TILE: usize = 16;
+            for y0 in (0..sw).step_by(TILE) {
+                let y1 = (y0 + TILE).min(sw);
+                for x0 in (0..sh).step_by(TILE) {
+                    let x1 = (x0 + TILE).min(sh);
+                    for y in y0..y1 {
+                        let drow = &mut dst[y * sh..(y + 1) * sh];
+                        for x in x0..x1 {
+                            drow[x] = src[x * sw + y];
+                        }
+                    }
                 }
             }
         }
@@ -92,22 +108,36 @@ fn transform_plane(
             }
         }
         (270, false) => {
+            const TILE: usize = 16;
             let sx = sw - 1;
-            for y in 0..sw {
-                let drow = &mut dst[y * sh..(y + 1) * sh];
-                let col = sx - y;
-                for x in 0..sh {
-                    drow[x] = src[x * sw + col];
+            for y0 in (0..sw).step_by(TILE) {
+                let y1 = (y0 + TILE).min(sw);
+                for x0 in (0..sh).step_by(TILE) {
+                    let x1 = (x0 + TILE).min(sh);
+                    for y in y0..y1 {
+                        let drow = &mut dst[y * sh..(y + 1) * sh];
+                        let col = sx - y;
+                        for x in x0..x1 {
+                            drow[x] = src[x * sw + col];
+                        }
+                    }
                 }
             }
         }
         (270, true) => {
+            const TILE: usize = 16;
             let sx = sw - 1;
-            for y in 0..sw {
-                let drow = &mut dst[y * sh..(y + 1) * sh];
-                let col = sx - y;
-                for x in 0..sh {
-                    drow[x] = src[(sh - 1 - x) * sw + col];
+            for y0 in (0..sw).step_by(TILE) {
+                let y1 = (y0 + TILE).min(sw);
+                for x0 in (0..sh).step_by(TILE) {
+                    let x1 = (x0 + TILE).min(sh);
+                    for y in y0..y1 {
+                        let drow = &mut dst[y * sh..(y + 1) * sh];
+                        let col = sx - y;
+                        for x in x0..x1 {
+                            drow[x] = src[(sh - 1 - x) * sw + col];
+                        }
+                    }
                 }
             }
         }
@@ -372,81 +402,146 @@ mod shm {
     }
 }
 
-struct WriterState {
-    shm: Option<shm::ShmWriter>,
-    scratch: Vec<u8>,
+#[derive(Default)]
+struct VcamMailbox {
+    pending_frame: Option<DecodedFrame>,
+    pending_clear: bool,
+    stop: bool,
+}
+
+fn publish_to_shm(
+    writer: &mut shm::ShmWriter,
+    scratch: &mut Vec<u8>,
+    frame: &DecodedFrame,
+    mirror: bool,
+) {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    if w < 16 || h < 16 || (w & 1) != 0 || (h & 1) != 0 {
+        return;
+    }
+    let needed = (w * h * 3) / 2;
+    if frame.i420.len() < needed || needed > MAX_SHM_DATA_BYTES {
+        return;
+    }
+
+    let rot = normalize_rotation(frame.rotation);
+    if rot == 0 && !mirror {
+        if w <= MAX_SHM_DIM && h <= MAX_SHM_DIM {
+            writer.write_frame(
+                w as u32,
+                h as u32,
+                frame.timestamp_us,
+                &frame.i420[..needed],
+            );
+        }
+    } else if let Some((out_w, out_h)) =
+        transform_i420(&frame.i420, w, h, rot, mirror, scratch)
+    {
+        writer.write_frame(out_w as u32, out_h as u32, frame.timestamp_us, scratch);
+    }
 }
 
 /// Publishes decoded upright/mirrored I420 frames into Windows shared memory
 /// for the `Coherence Camera` DirectShow virtual camera source filter.
+/// Uses a 1-slot background worker so the H.264 decoder thread never stalls on rotation/SHM writes.
 pub struct VcamSink {
-    mirror: Arc<AtomicBool>,
-    state: Mutex<WriterState>,
+    mailbox: Arc<(Mutex<VcamMailbox>, Condvar)>,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl VcamSink {
     pub fn new(mirror: Arc<AtomicBool>) -> Self {
-        let shm = shm::ShmWriter::open_or_create();
+        let mailbox = Arc::new((Mutex::new(VcamMailbox::default()), Condvar::new()));
+        let worker_box = Arc::clone(&mailbox);
+        let handle = thread::Builder::new()
+            .name("coherence-vcam-writer".into())
+            .spawn(move || {
+                let mut shm = shm::ShmWriter::open_or_create();
+                let mut scratch = Vec::new();
+                let (lock, cv) = &*worker_box;
+
+                loop {
+                    let (frame_opt, should_clear) = {
+                        let Ok(mut guard) = lock.lock() else {
+                            break;
+                        };
+                        while !guard.stop && guard.pending_frame.is_none() && !guard.pending_clear {
+                            guard = match cv.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if guard.stop {
+                            break;
+                        }
+                        let clear = guard.pending_clear;
+                        guard.pending_clear = false;
+                        let frame = guard.pending_frame.take();
+                        (frame, clear)
+                    };
+
+                    if should_clear {
+                        if let Some(writer) = shm.as_mut() {
+                            writer.clear();
+                        }
+                    }
+
+                    if let Some(frame) = frame_opt {
+                        if shm.is_none() {
+                            shm = shm::ShmWriter::open_or_create();
+                        }
+                        if let Some(writer) = shm.as_mut() {
+                            publish_to_shm(
+                                writer,
+                                &mut scratch,
+                                &frame,
+                                mirror.load(Ordering::Relaxed),
+                            );
+                        }
+                    }
+                }
+            })
+            .ok();
+
         Self {
-            mirror,
-            state: Mutex::new(WriterState {
-                shm,
-                scratch: Vec::new(),
-            }),
+            mailbox,
+            worker: Mutex::new(handle),
         }
     }
 }
 
 impl VideoSink for VcamSink {
     fn on_frame(&self, frame: &DecodedFrame) {
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
-        if state.shm.is_none() {
-            state.shm = shm::ShmWriter::open_or_create();
-        }
-        let Some(_) = state.shm.as_ref() else {
-            return;
-        };
-
-        let w = frame.width as usize;
-        let h = frame.height as usize;
-        if w < 16 || h < 16 || (w & 1) != 0 || (h & 1) != 0 {
-            return;
-        }
-        let needed = (w * h * 3) / 2;
-        if frame.i420.len() < needed || needed > MAX_SHM_DATA_BYTES {
-            return;
-        }
-
-        let rot = normalize_rotation(frame.rotation);
-        let mirror = self.mirror.load(Ordering::Relaxed);
-
-        let WriterState { shm, scratch } = &mut *state;
-        let Some(writer) = shm.as_mut() else {
-            return;
-        };
-
-        if rot == 0 && !mirror {
-            if w <= MAX_SHM_DIM && h <= MAX_SHM_DIM {
-                writer.write_frame(
-                    w as u32,
-                    h as u32,
-                    frame.timestamp_us,
-                    &frame.i420[..needed],
-                );
-            }
-        } else if let Some((out_w, out_h)) =
-            transform_i420(&frame.i420, w, h, rot, mirror, scratch)
-        {
-            writer.write_frame(out_w as u32, out_h as u32, frame.timestamp_us, scratch);
+        let (lock, cv) = &*self.mailbox;
+        if let Ok(mut guard) = lock.lock() {
+            guard.pending_clear = false;
+            guard.pending_frame = Some(frame.clone());
+            cv.notify_one();
         }
     }
 
     fn on_disconnected(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            if let Some(writer) = state.shm.as_mut() {
-                writer.clear();
+        let (lock, cv) = &*self.mailbox;
+        if let Ok(mut guard) = lock.lock() {
+            guard.pending_frame = None;
+            guard.pending_clear = true;
+            cv.notify_one();
+        }
+    }
+}
+
+impl Drop for VcamSink {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.mailbox;
+        if let Ok(mut guard) = lock.lock() {
+            guard.stop = true;
+            guard.pending_frame = None;
+            cv.notify_one();
+        }
+        if let Ok(mut handle_opt) = self.worker.lock() {
+            if let Some(handle) = handle_opt.take() {
+                let _ = handle.join();
             }
         }
     }

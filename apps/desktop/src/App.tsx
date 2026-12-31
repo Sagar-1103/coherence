@@ -9,9 +9,11 @@ import {
   EyeIcon,
   EyeOffIcon,
   FlipCameraIcon,
+  FocusIcon,
   MirrorIcon,
   RefreshIcon,
   RotateIcon,
+  SlidersIcon,
   TorchIcon,
   UsbIcon,
   WifiIcon,
@@ -28,20 +30,197 @@ type ConnectionStatus =
   | "idle"
   | "connecting"
   | "connected"
+  | "reconnecting"
   | { error: string };
 
 type ConnectTab = "usb" | "wifi";
-type QualityPreset = "smooth" | "balanced" | "smooth60" | "hd";
+type QualityPreset = "smooth" | "balanced" | "smooth60" | "hd" | "hd_sharp";
 
 const QUALITY_PRESETS: Record<
   QualityPreset,
-  { label: string; width: number; height: number; fps: number; bitrate_bps: number }
+  {
+    name: string;
+    label: string;
+    spec: string;
+    hint: string;
+    width: number;
+    height: number;
+    fps: number;
+    bitrate_bps: number;
+  }
 > = {
-  smooth: { label: "720p30 · 2.5M", width: 1280, height: 720, fps: 30, bitrate_bps: 2_500_000 },
-  balanced: { label: "720p30 · 4M", width: 1280, height: 720, fps: 30, bitrate_bps: 4_000_000 },
-  smooth60: { label: "720p60 · 4.5M", width: 1280, height: 720, fps: 60, bitrate_bps: 4_500_000 },
-  hd: { label: "1080p30 · 6M", width: 1920, height: 1080, fps: 30, bitrate_bps: 6_000_000 },
+  smooth: {
+    name: "720p Smooth",
+    label: "720p30 · 2.5M",
+    spec: "1280×720 · 30 fps · 2.5 Mbps",
+    hint: "Lowest Wi-Fi bandwidth & latency",
+    width: 1280,
+    height: 720,
+    fps: 30,
+    bitrate_bps: 2_500_000,
+  },
+  balanced: {
+    name: "720p Sharp",
+    label: "720p30 · 4M",
+    spec: "1280×720 · 30 fps · 4.0 Mbps",
+    hint: "Balanced calls & cleaner edges",
+    width: 1280,
+    height: 720,
+    fps: 30,
+    bitrate_bps: 4_000_000,
+  },
+  smooth60: {
+    name: "720p 60fps",
+    label: "720p60 · 4.5M",
+    spec: "1280×720 · 60 fps · 4.5 Mbps",
+    hint: "Fluid motion for gestures & demos",
+    width: 1280,
+    height: 720,
+    fps: 60,
+    bitrate_bps: 4_500_000,
+  },
+  hd: {
+    name: "1080p HD",
+    label: "1080p30 · 6M",
+    spec: "1920×1080 · 30 fps · 6.0 Mbps",
+    hint: "Crisp Full HD meetings & OBS",
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    bitrate_bps: 6_000_000,
+  },
+  hd_sharp: {
+    name: "1080p Sharp",
+    label: "1080p30 · 8.5M",
+    spec: "1920×1080 · 30 fps · 8.5 Mbps",
+    hint: "Max detail over USB or strong 5 GHz",
+    width: 1920,
+    height: 1080,
+    fps: 30,
+    bitrate_bps: 8_500_000,
+  },
 };
+
+const QUALITY_ORDER: QualityPreset[] = [
+  "smooth",
+  "balanced",
+  "smooth60",
+  "hd",
+  "hd_sharp",
+];
+
+function QualityPopover({
+  value,
+  onChange,
+}: {
+  value: QualityPreset;
+  onChange: (next: QualityPreset) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [open]);
+
+  const activePreset = QUALITY_PRESETS[value];
+
+  return (
+    <div ref={wrapRef} className="quality-menu-wrap">
+      <button
+        type="button"
+        className={`btn btn-soft quality-trigger ${open ? "open" : ""}`}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-label={`Stream quality preset: ${activePreset.name}`}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span>{activePreset.label}</span>
+        <svg
+          className="quality-chevron"
+          width={12}
+          height={12}
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="m6 9 6 6 6-6" />
+        </svg>
+      </button>
+
+      {open && (
+        <div
+          className="quality-popover"
+          role="listbox"
+          aria-label="Stream quality presets"
+        >
+          {QUALITY_ORDER.map((key) => {
+            const item = QUALITY_PRESETS[key];
+            const selected = key === value;
+            return (
+              <button
+                key={key}
+                type="button"
+                role="option"
+                aria-selected={selected}
+                className={`quality-option ${selected ? "selected" : ""}`}
+                onClick={() => {
+                  onChange(key);
+                  setOpen(false);
+                }}
+              >
+                <div className="quality-option-top">
+                  <span className="quality-option-name">{item.name}</span>
+                  <span className="quality-option-spec">{item.spec}</span>
+                </div>
+                <span className="quality-option-hint">{item.hint}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const PREFS_STORAGE_KEY = "coherence.prefs.v1";
+
+interface SavedPrefs {
+  connectTab?: ConnectTab;
+  wifiAddress?: string;
+  quality?: QualityPreset;
+}
+
+function loadSavedPrefs(): SavedPrefs {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(PREFS_STORAGE_KEY);
+    if (!raw) return {};
+    return JSON.parse(raw) as SavedPrefs;
+  } catch {
+    return {};
+  }
+}
 
 interface StreamStats {
   device_name: string | null;
@@ -54,9 +233,17 @@ interface StreamStats {
   rtt_ms: number | null;
   battery_percent: number | null;
   charging: boolean | null;
+  thermal_warning: boolean;
   active_lens: string | null;
   mirror: boolean;
   rotation_offset: number;
+  zoom_ratio: number;
+  max_zoom: number;
+  exposure_ev: number;
+  exposure_min: number;
+  exposure_max: number;
+  orientation_lock: "auto" | "portrait" | "landscape";
+  color_space: string;
 }
 
 interface DesktopStateEvent {
@@ -79,6 +266,12 @@ function isTauriRuntime(): boolean {
 }
 
 function App() {
+  const initialPrefsRef = useRef<SavedPrefs | null>(null);
+  if (initialPrefsRef.current === null) {
+    initialPrefsRef.current = loadSavedPrefs();
+  }
+  const initialPrefs = initialPrefsRef.current;
+
   const [status, setStatus] = useState<ConnectionStatus>("idle");
   const [stats, setStats] = useState<StreamStats>({
     device_name: null,
@@ -91,33 +284,58 @@ function App() {
     rtt_ms: null,
     battery_percent: null,
     charging: null,
+    thermal_warning: false,
     active_lens: null,
     mirror: false,
     rotation_offset: 0,
+    zoom_ratio: 1,
+    max_zoom: 1,
+    exposure_ev: 0,
+    exposure_min: 0,
+    exposure_max: 0,
+    orientation_lock: "auto",
+    color_space: "bt709",
   });
-  const [connectTab, setConnectTab] = useState<ConnectTab>("usb");
+  const [connectTab, setConnectTab] = useState<ConnectTab>(initialPrefs.connectTab ?? "usb");
   const [usbDevices, setUsbDevices] = useState<AdbDevice[]>([]);
   const [wifiDevices, setWifiDevices] = useState<DiscoveredDevice[]>([]);
-  const [wifiAddress, setWifiAddress] = useState("");
+  const [wifiAddress, setWifiAddress] = useState(initialPrefs.wifiAddress ?? "");
+  const [wifiPin, setWifiPin] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
   const [torchOn, setTorchOn] = useState(false);
   const [previewVisible, setPreviewVisible] = useState(true);
+  const [tuneOpen, setTuneOpen] = useState(false);
   const [scanningUsb, setScanningUsb] = useState(false);
   const [scanningWifi, setScanningWifi] = useState(false);
   const [sweepActive, setSweepActive] = useState(false);
   const [connectingWifiAddress, setConnectingWifiAddress] = useState<string | null>(null);
-  const [quality, setQuality] = useState<QualityPreset>("smooth");
+  const [quality, setQuality] = useState<QualityPreset>(
+    initialPrefs.quality && initialPrefs.quality in QUALITY_PRESETS
+      ? initialPrefs.quality
+      : "smooth"
+  );
   const [mirror, setMirror] = useState(false);
   const [vcamStatus, setVcamStatus] = useState<VcamStatus | null>(null);
   const [vcamBusy, setVcamBusy] = useState(false);
   const [vcamNotice, setVcamNotice] = useState<string | null>(null);
   const wifiScanInFlightRef = useRef(false);
-  const wifiAddressEditedRef = useRef(false);
+  const wifiAddressEditedRef = useRef(Boolean(initialPrefs.wifiAddress));
 
   const isConnected = status === "connected";
+  const isReconnecting = status === "reconnecting";
   const isConnecting = status === "connecting";
   const isStreaming = isConnected && stats.streaming;
-  const showWifiRadar = !isConnected && !isStreaming && connectTab === "wifi";
+  const showWifiRadar = !isConnected && !isReconnecting && !isStreaming && connectTab === "wifi";
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      const payload: SavedPrefs = { connectTab, wifiAddress, quality };
+      window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota / privacy mode errors.
+    }
+  }, [connectTab, wifiAddress, quality]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -207,7 +425,7 @@ function App() {
     }
   }
 
-  async function connectToWifiAddress(targetAddress: string) {
+  async function connectToWifiAddress(targetAddress: string, explicitPin?: string) {
     if (!isTauriRuntime()) return;
     setActionError(null);
     const trimmed = targetAddress.trim();
@@ -220,8 +438,10 @@ function App() {
     setConnectingWifiAddress(trimmed);
     setStatus("connecting");
     try {
+      const pinValue = (explicitPin ?? wifiPin).trim();
       await invoke("connect_wifi", {
         address: trimmed,
+        token: pinValue.length > 0 ? pinValue : null,
       });
     } catch (e) {
       setStatus("idle");
@@ -306,6 +526,26 @@ function App() {
     });
   }
 
+  async function handleZoomChange(ratio: number) {
+    if (!isTauriRuntime() || !isConnected) return;
+    await invoke("send_control", { cmd: { cmd: "set_zoom", ratio } });
+  }
+
+  async function handleExposureChange(ev: number) {
+    if (!isTauriRuntime() || !isConnected) return;
+    await invoke("send_control", { cmd: { cmd: "set_exposure", ev } });
+  }
+
+  async function handleTriggerFocus() {
+    if (!isTauriRuntime() || !isConnected) return;
+    await invoke("send_control", { cmd: { cmd: "trigger_focus" } });
+  }
+
+  async function handleOrientationLock(mode: "auto" | "portrait" | "landscape") {
+    if (!isTauriRuntime() || !isConnected) return;
+    await invoke("send_control", { cmd: { cmd: "set_orientation_lock", mode } });
+  }
+
   async function refreshVcamStatus() {
     if (!isTauriRuntime()) return;
     try {
@@ -345,9 +585,17 @@ function App() {
 
   const readyUsb = usbDevices.find((d) => d.state === "device");
   const unauthorizedUsb = usbDevices.find((d) => d.state === "unauthorized");
+  const selectedWifiDevice = wifiDevices.find(
+    (d) => `${d.ip}:${d.port}` === wifiAddress.trim()
+  );
   const errorText =
     actionError ??
     (typeof status === "object" && "error" in status ? status.error : null);
+  const showPinInput = Boolean(
+    selectedWifiDevice?.auth_required ||
+      wifiPin.length > 0 ||
+      (errorText && errorText.toLowerCase().includes("pin"))
+  );
 
   return (
     <main className="workspace">
@@ -391,17 +639,19 @@ function App() {
               className={`dot ${
                 isStreaming || isConnected
                   ? "dot-live"
-                  : isConnecting
+                  : isConnecting || isReconnecting
                     ? "dot-warn dot-pulse"
                     : "dot-idle"
               }`}
             />
             <span>
-              {isConnected
-                ? `${stats.device_name ?? "Phone"} · ${stats.transport?.toUpperCase() ?? "USB"} · ${isStreaming ? "Live" : "Connected"}`
-                : isConnecting
-                  ? "Connecting…"
-                  : "Not connected"}
+              {isReconnecting
+                ? `${stats.device_name ?? "Phone"} · Reconnecting…`
+                : isConnected
+                  ? `${stats.device_name ?? "Phone"} · ${stats.transport?.toUpperCase() ?? "USB"} · ${isStreaming ? "Live" : "Connected"}`
+                  : isConnecting
+                    ? "Connecting…"
+                    : "Not connected"}
             </span>
           </span>
         </div>
@@ -413,6 +663,7 @@ function App() {
             active={isStreaming && previewVisible}
             rotationOffset={0}
             mirror={mirror}
+            colorSpace={stats.color_space}
             className={`preview-canvas ${isStreaming && previewVisible ? "visible" : "hidden"}`}
           />
 
@@ -441,6 +692,12 @@ function App() {
                   </span>
                 </>
               )}
+              {stats.thermal_warning && (
+                <>
+                  <span className="hud-sep" aria-hidden="true">·</span>
+                  <span>Warm</span>
+                </>
+              )}
             </div>
           )}
 
@@ -459,6 +716,26 @@ function App() {
                 void connectToWifiAddress(`${device.ip}:${device.port}`)
               }
             />
+          ) : isReconnecting ? (
+            <div className="stage-message">
+              <div className="stage-connected-line">
+                <span className="dot dot-warn dot-pulse" />
+                <span>Connection interrupted</span>
+              </div>
+              <h2 className="stage-device-name">
+                {stats.device_name ?? "Phone"}
+              </h2>
+              <p className="stage-sub">
+                Reconnecting automatically — Coherence Camera holds your standby logo in the meantime.
+              </p>
+              <button
+                type="button"
+                className="btn stage-start-btn"
+                onClick={() => void handleDisconnect()}
+              >
+                Cancel
+              </button>
+            </div>
           ) : !isConnected ? (
             <div className="stage-message">
               <p className="stage-title">
@@ -518,7 +795,7 @@ function App() {
       </section>
 
       <footer className="dock-wrap">
-        {!isConnected ? (
+        {!isConnected && !isReconnecting ? (
           <div className="dock-card">
             <div className="segmented" role="tablist" aria-label="Connection transport">
               <button
@@ -635,6 +912,24 @@ function App() {
                       </button>
                     )}
                 </div>
+                {showPinInput && (
+                  <input
+                    id="wifi-pin"
+                    name="wifiPin"
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={8}
+                    className="ip-input pin-input"
+                    value={wifiPin}
+                    onChange={(e) => {
+                      setActionError(null);
+                      setWifiPin(e.currentTarget.value);
+                    }}
+                    placeholder="PIN"
+                    aria-label="Wi-Fi pairing PIN"
+                    autoComplete="off"
+                  />
+                )}
                 <button
                   type="button"
                   className="btn btn-soft btn-circle"
@@ -657,6 +952,19 @@ function App() {
               </form>
             )}
           </div>
+        ) : isReconnecting ? (
+          <div className="dock-card dock-active">
+            <div className="device-readout">
+              <span className="device-label">Reconnecting to {stats.device_name ?? "Phone"}…</span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-soft"
+              onClick={() => void handleDisconnect()}
+            >
+              Disconnect
+            </button>
+          </div>
         ) : !isStreaming ? (
           <div className="dock-card dock-active">
             <div className="active-controls-left">
@@ -668,18 +976,10 @@ function App() {
                 <FlipCameraIcon size={15} />
                 <span>{stats.active_lens === "front" ? "Front lens" : "Back lens"}</span>
               </button>
-              <select
-                aria-label="Stream quality preset"
-                className="quality-select"
+              <QualityPopover
                 value={quality}
-                onChange={(e) => void handleQualityChange(e.currentTarget.value as QualityPreset)}
-              >
-                {Object.entries(QUALITY_PRESETS).map(([key, preset]) => (
-                  <option key={key} value={key}>
-                    {preset.label}
-                  </option>
-                ))}
-              </select>
+                onChange={(next) => void handleQualityChange(next)}
+              />
             </div>
             <div className="active-controls-left">
               <button
@@ -741,18 +1041,20 @@ function App() {
               >
                 <MirrorIcon size={15} />
               </button>
-              <select
-                aria-label="Stream quality preset"
-                className="quality-select"
-                value={quality}
-                onChange={(e) => void handleQualityChange(e.currentTarget.value as QualityPreset)}
+              <button
+                type="button"
+                className={`btn btn-circle ${tuneOpen ? "btn-primary" : "btn-soft"}`}
+                onClick={() => setTuneOpen((v) => !v)}
+                aria-pressed={tuneOpen}
+                aria-label="Toggle camera tuning controls"
+                title="Focus, Zoom, Exposure & Orientation"
               >
-                {Object.entries(QUALITY_PRESETS).map(([key, preset]) => (
-                  <option key={key} value={key}>
-                    {preset.label}
-                  </option>
-                ))}
-              </select>
+                <SlidersIcon size={15} />
+              </button>
+              <QualityPopover
+                value={quality}
+                onChange={(next) => void handleQualityChange(next)}
+              />
             </div>
             <div className="active-controls-right">
               <button
@@ -769,6 +1071,63 @@ function App() {
               >
                 Disconnect
               </button>
+            </div>
+          </div>
+        )}
+
+        {isStreaming && tuneOpen && (
+          <div className="dock-card dock-tune-row" aria-label="Camera tuning controls">
+            <button
+              type="button"
+              className="btn btn-soft"
+              onClick={() => void handleTriggerFocus()}
+              title="Trigger autofocus"
+            >
+              <FocusIcon size={14} />
+              <span>Focus</span>
+            </button>
+
+            <label className="tune-group">
+              <span className="tune-label">Zoom {stats.zoom_ratio.toFixed(1)}×</span>
+              <input
+                type="range"
+                className="tune-range"
+                min={1}
+                max={Math.max(1, stats.max_zoom)}
+                step={0.1}
+                disabled={stats.max_zoom <= 1.05}
+                value={Math.min(Math.max(1, stats.zoom_ratio), Math.max(1, stats.max_zoom))}
+                onChange={(e) => void handleZoomChange(Number(e.currentTarget.value))}
+              />
+            </label>
+
+            <label className="tune-group">
+              <span className="tune-label">
+                EV {stats.exposure_ev > 0 ? `+${stats.exposure_ev}` : stats.exposure_ev}
+              </span>
+              <input
+                type="range"
+                className="tune-range"
+                min={stats.exposure_min}
+                max={stats.exposure_max}
+                step={1}
+                disabled={stats.exposure_max <= stats.exposure_min}
+                value={stats.exposure_ev}
+                onChange={(e) => void handleExposureChange(Number(e.currentTarget.value))}
+              />
+            </label>
+
+            <div className="tune-seg" role="group" aria-label="Orientation lock">
+              {(["auto", "portrait", "landscape"] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  className={`tune-seg-btn ${stats.orientation_lock === mode ? "active" : ""}`}
+                  onClick={() => void handleOrientationLock(mode)}
+                >
+                  {mode === "auto" ? "Auto" : mode === "portrait" ? "Port" : "Land"}
+                </button>
+              ))}
             </div>
           </div>
         )}

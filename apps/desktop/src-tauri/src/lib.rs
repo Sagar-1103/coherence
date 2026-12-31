@@ -34,6 +34,31 @@ struct ActiveSession {
     usb_forward_port: Option<u16>,
 }
 
+#[derive(Clone, Copy)]
+struct LastStreamPreset {
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_bps: u32,
+}
+
+impl Default for LastStreamPreset {
+    fn default() -> Self {
+        Self {
+            width: 1280,
+            height: 720,
+            fps: 30,
+            bitrate_bps: 2_500_000,
+        }
+    }
+}
+
+struct TrayControls {
+    stream_item: MenuItem<tauri::Wry>,
+    switch_item: MenuItem<tauri::Wry>,
+    disconnect_item: MenuItem<tauri::Wry>,
+}
+
 struct AppState {
     session: tokio::sync::Mutex<Option<ActiveSession>>,
     latest_frame: Arc<Mutex<LatestPreviewSlot>>,
@@ -41,6 +66,8 @@ struct AppState {
     vcam: Arc<VcamSink>,
     preview_enabled: Arc<AtomicBool>,
     window_visible: Arc<AtomicBool>,
+    last_preset: Mutex<LastStreamPreset>,
+    tray_controls: Mutex<Option<TrayControls>>,
 }
 
 impl Default for AppState {
@@ -54,6 +81,8 @@ impl Default for AppState {
             vcam,
             preview_enabled: Arc::new(AtomicBool::new(true)),
             window_visible: Arc::new(AtomicBool::new(true)),
+            last_preset: Mutex::new(LastStreamPreset::default()),
+            tray_controls: Mutex::new(None),
         }
     }
 }
@@ -78,6 +107,44 @@ impl VideoSink for PreviewSlotSink {
     }
 }
 
+fn update_tray_ui(app: &AppHandle, status: &ConnectionStatus, stats: &StreamStats) {
+    let state = app.state::<AppState>();
+    let connected = matches!(status, ConnectionStatus::Connected);
+    let active_or_reconnecting = matches!(
+        status,
+        ConnectionStatus::Connected | ConnectionStatus::Reconnecting | ConnectionStatus::Connecting
+    );
+
+    if let Ok(guard) = state.tray_controls.lock() {
+        if let Some(controls) = guard.as_ref() {
+            let _ = controls.stream_item.set_text(if stats.streaming {
+                "Stop Stream"
+            } else {
+                "Start Stream"
+            });
+            let _ = controls.stream_item.set_enabled(connected);
+            let _ = controls.switch_item.set_enabled(connected);
+            let _ = controls.disconnect_item.set_enabled(active_or_reconnecting);
+        }
+    }
+
+    if let Some(tray) = app.tray_by_id("coherence-tray") {
+        let device = stats.device_name.as_deref().unwrap_or("Phone");
+        let tooltip = match status {
+            ConnectionStatus::Connected if stats.streaming => {
+                format!(
+                    "Coherence — {} · {}×{} · Live",
+                    device, stats.width, stats.height
+                )
+            }
+            ConnectionStatus::Connected => format!("Coherence — {} · Connected", device),
+            ConnectionStatus::Reconnecting => format!("Coherence — {} · Reconnecting…", device),
+            _ => "Coherence — Background Camera".to_string(),
+        };
+        let _ = tray.set_tooltip(Some(&tooltip));
+    }
+}
+
 async fn stop_active_session(state: &AppState) {
     let mut guard = state.session.lock().await;
     if let Some(active) = guard.take() {
@@ -86,6 +153,7 @@ async fn stop_active_session(state: &AppState) {
             remove_adb_forward(port).await;
         }
     }
+    state.vcam_mirror.store(false, Ordering::Relaxed);
     state.vcam.on_disconnected();
     if let Ok(mut slot) = state.latest_frame.lock() {
         slot.seq = slot.seq.wrapping_add(1);
@@ -111,6 +179,7 @@ fn spawn_state_emitter(app: AppHandle, handle: &SessionHandle, vcam_mirror: Arc<
             let status = status_rx.borrow().clone();
             let stats = stats_rx.borrow().clone();
             vcam_mirror.store(stats.mirror, Ordering::Relaxed);
+            update_tray_ui(&app, &status, &stats);
             let is_terminal = matches!(status, ConnectionStatus::Idle | ConnectionStatus::Error(_));
             let _ = app.emit("coherence://state", DesktopStateEvent { status, stats });
             if is_terminal {
@@ -181,6 +250,7 @@ async fn connect_wifi(
     app: AppHandle,
     state: State<'_, AppState>,
     address: String,
+    token: Option<String>,
 ) -> Result<(), String> {
     stop_active_session(&state).await;
 
@@ -194,12 +264,16 @@ async fn connect_wifi(
         format!("{trimmed}:{DEFAULT_PORT}")
     };
 
+    let clean_token = token
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+
     let preview_sink: Arc<dyn VideoSink> = Arc::new(PreviewSlotSink {
         slot: Arc::clone(&state.latest_frame),
     });
     let vcam_sink: Arc<dyn VideoSink> = Arc::clone(&state.vcam) as Arc<dyn VideoSink>;
 
-    let handle = connect_stream(addr, TransportMode::Wifi, None, vec![preview_sink, vcam_sink])
+    let handle = connect_stream(addr, TransportMode::Wifi, clean_token, vec![preview_sink, vcam_sink])
         .await
         .map_err(|e| e.to_string())?;
 
@@ -215,11 +289,14 @@ async fn connect_wifi(
 #[tauri::command]
 async fn disconnect(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     stop_active_session(&state).await;
+    let idle = ConnectionStatus::Idle;
+    let empty_stats = StreamStats::default();
+    update_tray_ui(&app, &idle, &empty_stats);
     let _ = app.emit(
         "coherence://state",
         DesktopStateEvent {
-            status: ConnectionStatus::Idle,
-            stats: StreamStats::default(),
+            status: idle,
+            stats: empty_stats,
         },
     );
     Ok(())
@@ -227,8 +304,32 @@ async fn disconnect(app: AppHandle, state: State<'_, AppState>) -> Result<(), St
 
 #[tauri::command]
 async fn send_control(state: State<'_, AppState>, cmd: ControlCommand) -> Result<(), String> {
-    if let ControlCommand::SetMirror { enabled } = cmd {
-        state.vcam_mirror.store(enabled, Ordering::Relaxed);
+    match &cmd {
+        ControlCommand::SetMirror { enabled } => {
+            state.vcam_mirror.store(*enabled, Ordering::Relaxed);
+        }
+        ControlCommand::StartStream {
+            width,
+            height,
+            fps,
+            bitrate_bps,
+        }
+        | ControlCommand::SetQuality {
+            width,
+            height,
+            fps,
+            bitrate_bps,
+        } => {
+            if let Ok(mut preset) = state.last_preset.lock() {
+                *preset = LastStreamPreset {
+                    width: *width,
+                    height: *height,
+                    fps: *fps,
+                    bitrate_bps: *bitrate_bps,
+                };
+            }
+        }
+        _ => {}
     }
     let guard = state.session.lock().await;
     let Some(active) = guard.as_ref() else {
@@ -317,10 +418,32 @@ pub fn run() {
         .manage(AppState::default())
         .setup(|app| {
             let show_item = MenuItem::with_id(app, "show", "Open Coherence", true, None::<&str>)?;
-            let disconnect_item = MenuItem::with_id(app, "disconnect", "Disconnect", true, None::<&str>)?;
+            let stream_item = MenuItem::with_id(app, "stream", "Start Stream", false, None::<&str>)?;
+            let switch_item = MenuItem::with_id(app, "switch", "Switch Camera", false, None::<&str>)?;
+            let disconnect_item = MenuItem::with_id(app, "disconnect", "Disconnect", false, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit Coherence", true, None::<&str>)?;
-            let sep = PredefinedMenuItem::separator(app)?;
-            let menu = Menu::with_items(app, &[&show_item, &disconnect_item, &sep, &quit_item])?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &show_item,
+                    &sep1,
+                    &stream_item,
+                    &switch_item,
+                    &disconnect_item,
+                    &sep2,
+                    &quit_item,
+                ],
+            )?;
+
+            if let Ok(mut guard) = app.state::<AppState>().tray_controls.lock() {
+                *guard = Some(TrayControls {
+                    stream_item: stream_item.clone(),
+                    switch_item: switch_item.clone(),
+                    disconnect_item: disconnect_item.clone(),
+                });
+            }
 
             let mut tray_builder = TrayIconBuilder::with_id("coherence-tray")
                 .tooltip("Coherence — Background Camera")
@@ -328,16 +451,58 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => show_main_window(app),
+                    "stream" => {
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let state = app_handle.state::<AppState>();
+                            let preset = state
+                                .last_preset
+                                .lock()
+                                .map(|g| *g)
+                                .unwrap_or_default();
+                            let guard = state.session.lock().await;
+                            if let Some(active) = guard.as_ref() {
+                                let streaming = active.handle.stats_rx.borrow().streaming;
+                                let cmd = if streaming {
+                                    ControlCommand::StopStream
+                                } else {
+                                    ControlCommand::StartStream {
+                                        width: preset.width,
+                                        height: preset.height,
+                                        fps: preset.fps,
+                                        bitrate_bps: preset.bitrate_bps,
+                                    }
+                                };
+                                let _ = active.handle.send_command(cmd).await;
+                            }
+                        });
+                    }
+                    "switch" => {
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let state = app_handle.state::<AppState>();
+                            let guard = state.session.lock().await;
+                            if let Some(active) = guard.as_ref() {
+                                let _ = active
+                                    .handle
+                                    .send_command(ControlCommand::SwitchCamera { facing: None })
+                                    .await;
+                            }
+                        });
+                    }
                     "disconnect" => {
                         let app_handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             let state = app_handle.state::<AppState>();
                             stop_active_session(&state).await;
+                            let idle = ConnectionStatus::Idle;
+                            let empty_stats = StreamStats::default();
+                            update_tray_ui(&app_handle, &idle, &empty_stats);
                             let _ = app_handle.emit(
                                 "coherence://state",
                                 DesktopStateEvent {
-                                    status: ConnectionStatus::Idle,
-                                    stats: StreamStats::default(),
+                                    status: idle,
+                                    stats: empty_stats,
                                 },
                             );
                         });

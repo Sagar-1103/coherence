@@ -6,7 +6,13 @@ members = [
   "crates/coherence-core",
 ]
 
-# Keep video codec crates fast even in `tauri dev` debug builds.
+# Keep video codec and frame-processing crates fast even in `tauri dev` debug builds.
+[profile.dev.package.coherence-core]
+opt-level = 3
+
+[profile.dev.package.coherence-protocol]
+opt-level = 3
+
 [profile.dev.package.openh264]
 opt-level = 3
 

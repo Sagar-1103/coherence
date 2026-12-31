@@ -69,6 +69,12 @@ const VIDEO_PRESETS: ReadonlyArray<{
     subtitle: "1920×1080 · 30 fps · 6.0 Mbps",
     config: { width: 1920, height: 1080, fps: 30, bitrate: 6_000_000 },
   },
+  {
+    id: "hd_sharp",
+    label: "1080p Sharp",
+    subtitle: "1920×1080 · 30 fps · 8.5 Mbps",
+    config: { width: 1920, height: 1080, fps: 30, bitrate: 8_500_000 },
+  },
 ];
 
 function FlipGlyph({ color }: { color: string }) {
@@ -188,6 +194,13 @@ export default function App() {
   );
   const [torchOn, setTorchOn] = useState(false);
   const [dimmed, setDimmed] = useState(false);
+  const [appForeground, setAppForeground] = useState(AppState.currentState === "active");
+  const [orientationLock, setOrientationLock] = useState<"auto" | "portrait" | "landscape">(
+    () => CoherenceStream?.getStatus()?.orientationLock ?? "auto"
+  );
+  const [zoomRatio, setZoomRatio] = useState(() => CoherenceStream?.getStatus()?.zoomRatio ?? 1);
+  const [exposureEv, setExposureEv] = useState(() => CoherenceStream?.getStatus()?.exposureEv ?? 0);
+  const [authPin, setAuthPin] = useState<string | null>(() => CoherenceStream?.getStatus()?.authPin ?? null);
   const [permissionError, setPermissionError] = useState<string | null>(null);
 
   const lastTapRef = useRef(0);
@@ -213,6 +226,18 @@ export default function App() {
     }
     if (typeof next.rotationOffset === "number") {
       setRotationOffset(next.rotationOffset);
+    }
+    if (next.orientationLock) {
+      setOrientationLock(next.orientationLock);
+    }
+    if (typeof next.zoomRatio === "number") {
+      setZoomRatio(next.zoomRatio);
+    }
+    if (typeof next.exposureEv === "number") {
+      setExposureEv(next.exposureEv);
+    }
+    if (next.authPin !== undefined) {
+      setAuthPin(next.authPin);
     }
     if (next.width > 0 && next.height > 0 && next.fps > 0) {
       setVideoConfig((prev) => ({
@@ -275,7 +300,9 @@ export default function App() {
     );
 
     const appStateSub = AppState.addEventListener("change", (nextState) => {
-      if (nextState === "active") {
+      const active = nextState === "active";
+      setAppForeground(active);
+      if (active) {
         refreshInsets();
         applyNativeStatus(stream.getStatus());
       }
@@ -414,6 +441,36 @@ export default function App() {
     const next = force ?? !torchOn;
     setTorchOn(next);
     await CoherenceStream.setTorch(next);
+  }
+
+  async function handleOrientationLockChange(mode: "auto" | "portrait" | "landscape") {
+    setOrientationLock(mode);
+    if (!CoherenceStream) return;
+    await CoherenceStream.setOrientationLock(mode);
+  }
+
+  async function handleZoomChange(ratio: number) {
+    const maxZ = Math.max(1, status.maxZoom ?? 4);
+    const clamped = Math.round(Math.min(maxZ, Math.max(1, ratio)) * 10) / 10;
+    setZoomRatio(clamped);
+    if (!CoherenceStream) return;
+    await CoherenceStream.setZoom(clamped);
+  }
+
+  async function handleExposureChange(ev: number) {
+    const minEv = status.exposureMin ?? -6;
+    const maxEv = status.exposureMax ?? 6;
+    const clamped = Math.min(maxEv, Math.max(minEv, Math.round(ev)));
+    setExposureEv(clamped);
+    if (!CoherenceStream) return;
+    await CoherenceStream.setExposure(clamped);
+  }
+
+  async function handleToggleAuthPin(enabled: boolean) {
+    if (!CoherenceStream) return;
+    const nextPin = enabled ? String(Math.floor(1000 + Math.random() * 9000)) : null;
+    setAuthPin(nextPin);
+    await CoherenceStream.setAuthPin(nextPin);
   }
 
   function handleDimmerPress() {
@@ -570,8 +627,8 @@ export default function App() {
             <View style={styles.previewStage}>
               {isStreaming && CoherencePreviewView ? (
                 <CoherencePreviewView
-                  active
-                  mirrored={mirror}
+                  active={!dimmed && appForeground}
+                  mirrored={status.activeLens === "front" ? false : mirror}
                   style={styles.previewNative}
                 />
               ) : !isConnected ? (
@@ -631,8 +688,10 @@ export default function App() {
                     <View style={[styles.statusDot, styles.dotConnected]} />
                     <Text style={styles.monitorOsdText}>
                       {videoConfig.width}×{videoConfig.height} · {videoConfig.fps} fps
+                      {zoomRatio > 1.05 ? ` · ${zoomRatio.toFixed(1)}×` : ""}
                       {rotationOffset > 0 ? ` · ${rotationOffset}°` : ""}
                       {mirror ? " · Mirror" : ""}
+                      {status.thermalWarning ? " · Warm" : ""}
                     </Text>
                   </View>
 
@@ -1037,6 +1096,142 @@ export default function App() {
 
                   <View style={[styles.groupRow, styles.groupRowBorder]}>
                     <View style={styles.rowTextCol}>
+                      <Text style={styles.rowLabel}>Orientation lock</Text>
+                      <Text style={styles.rowSub}>
+                        Keep Auto or lock Portrait / Landscape
+                      </Text>
+                    </View>
+                    <View style={styles.miniSegmentGroup}>
+                      {(
+                        [
+                          { id: "auto", label: "Auto" },
+                          { id: "portrait", label: "Port" },
+                          { id: "landscape", label: "Land" },
+                        ] as const
+                      ).map((opt) => {
+                        const active = orientationLock === opt.id;
+                        return (
+                          <Pressable
+                            key={opt.id}
+                            onPress={() => void handleOrientationLockChange(opt.id)}
+                            style={[
+                              styles.miniSegment,
+                              active && styles.miniSegmentActive,
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.miniSegmentText,
+                                active && styles.miniSegmentTextActive,
+                              ]}
+                            >
+                              {opt.label}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+
+                  <View style={[styles.groupRow, styles.groupRowBorder]}>
+                    <View style={styles.rowTextCol}>
+                      <Text style={styles.rowLabel}>Zoom</Text>
+                      <Text style={styles.rowSub}>
+                        {`${zoomRatio.toFixed(1)}× (max ${(status.maxZoom ?? 1).toFixed(1)}×)`}
+                      </Text>
+                    </View>
+                    <View style={styles.miniSegmentGroup}>
+                      {[1, 1.5, 2, 3]
+                        .filter((z) => z === 1 || z <= (status.maxZoom ?? 4) + 0.05)
+                        .map((z) => {
+                          const active = Math.abs(zoomRatio - z) < 0.15;
+                          return (
+                            <Pressable
+                              key={z}
+                              disabled={(status.maxZoom ?? 1) <= 1.05 && z > 1}
+                              onPress={() => void handleZoomChange(z)}
+                              style={[
+                                styles.miniSegment,
+                                active && styles.miniSegmentActive,
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.miniSegmentText,
+                                  active && styles.miniSegmentTextActive,
+                                ]}
+                              >
+                                {`${z}×`}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                    </View>
+                  </View>
+
+                  <View style={[styles.groupRow, styles.groupRowBorder]}>
+                    <View style={styles.rowTextCol}>
+                      <Text style={styles.rowLabel}>Exposure (EV)</Text>
+                      <Text style={styles.rowSub}>
+                        {exposureEv > 0 ? `+${exposureEv}` : `${exposureEv}`}
+                      </Text>
+                    </View>
+                    <View style={styles.miniSegmentGroup}>
+                      <Pressable
+                        disabled={(status.exposureMax ?? 0) <= (status.exposureMin ?? 0)}
+                        onPress={() => void handleExposureChange(exposureEv - 2)}
+                        style={styles.miniSegment}
+                      >
+                        <Text style={styles.miniSegmentText}>−</Text>
+                      </Pressable>
+                      <Pressable
+                        disabled={(status.exposureMax ?? 0) <= (status.exposureMin ?? 0)}
+                        onPress={() => void handleExposureChange(0)}
+                        style={[
+                          styles.miniSegment,
+                          exposureEv === 0 && styles.miniSegmentActive,
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.miniSegmentText,
+                            exposureEv === 0 && styles.miniSegmentTextActive,
+                          ]}
+                        >
+                          0
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        disabled={(status.exposureMax ?? 0) <= (status.exposureMin ?? 0)}
+                        onPress={() => void handleExposureChange(exposureEv + 2)}
+                        style={styles.miniSegment}
+                      >
+                        <Text style={styles.miniSegmentText}>+</Text>
+                      </Pressable>
+                    </View>
+                  </View>
+
+                  <Pressable
+                    disabled={!isStreaming || !CoherenceStream}
+                    onPress={() => void CoherenceStream?.triggerFocus()}
+                    style={({ pressed }) => [
+                      styles.groupRow,
+                      styles.groupRowBorder,
+                      pressed && styles.rowPressed,
+                      (!isStreaming || !CoherenceStream) && styles.rowMuted,
+                    ]}
+                  >
+                    <View style={styles.rowTextCol}>
+                      <Text style={styles.rowLabel}>Refocus camera (AF)</Text>
+                      <Text style={styles.rowSub}>
+                        Triggers continuous autofocus pulse
+                      </Text>
+                    </View>
+                    <Text style={styles.rowActionText}>Focus</Text>
+                  </Pressable>
+
+                  <View style={[styles.groupRow, styles.groupRowBorder]}>
+                    <View style={styles.rowTextCol}>
                       <Text style={styles.rowLabel}>Mirror horizontally</Text>
                       <Text style={styles.rowSub}>
                         Syncs preview and desktop output
@@ -1176,6 +1371,40 @@ export default function App() {
                     <Text style={styles.rowValue}>
                       {status.clientIp ?? "Not connected"}
                     </Text>
+                  </View>
+                  <View style={[styles.groupRow, styles.groupRowBorder]}>
+                    <View style={styles.rowTextCol}>
+                      <Text style={styles.rowLabel}>Wi-Fi pairing PIN</Text>
+                      <Text style={styles.rowSub}>
+                        {authPin
+                          ? `PIN: ${authPin} (required on Wi-Fi)`
+                          : "Require 4-digit PIN on shared Wi-Fi"}
+                      </Text>
+                    </View>
+                    <View style={styles.miniSegmentGroup}>
+                      {[false, true].map((enabled) => {
+                        const active = Boolean(authPin) === enabled;
+                        return (
+                          <Pressable
+                            key={String(enabled)}
+                            onPress={() => void handleToggleAuthPin(enabled)}
+                            style={[
+                              styles.miniSegment,
+                              active && styles.miniSegmentActive,
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.miniSegmentText,
+                                active && styles.miniSegmentTextActive,
+                              ]}
+                            >
+                              {enabled ? "On" : "Off"}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
                   </View>
                   {isConnected && (
                     <Pressable

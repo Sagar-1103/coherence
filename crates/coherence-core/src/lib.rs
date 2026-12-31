@@ -47,10 +47,11 @@ pub enum ConnectionStatus {
     Idle,
     Connecting,
     Connected,
+    Reconnecting,
     Error(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamStats {
     pub device_name: Option<String>,
     pub transport: Option<TransportMode>,
@@ -62,9 +63,45 @@ pub struct StreamStats {
     pub rtt_ms: Option<u32>,
     pub battery_percent: Option<u8>,
     pub charging: Option<bool>,
+    pub thermal_warning: bool,
     pub active_lens: Option<String>,
     pub mirror: bool,
     pub rotation_offset: u16,
+    pub zoom_ratio: f32,
+    pub max_zoom: f32,
+    pub exposure_ev: i32,
+    pub exposure_min: i32,
+    pub exposure_max: i32,
+    pub orientation_lock: String,
+    pub color_space: String,
+}
+
+impl Default for StreamStats {
+    fn default() -> Self {
+        Self {
+            device_name: None,
+            transport: None,
+            streaming: false,
+            width: 0,
+            height: 0,
+            fps: 0.0,
+            bitrate_kbps: 0,
+            rtt_ms: None,
+            battery_percent: None,
+            charging: None,
+            thermal_warning: false,
+            active_lens: None,
+            mirror: false,
+            rotation_offset: 0,
+            zoom_ratio: 1.0,
+            max_zoom: 1.0,
+            exposure_ev: 0,
+            exposure_min: 0,
+            exposure_max: 0,
+            orientation_lock: "auto".to_string(),
+            color_space: "bt601".to_string(),
+        }
+    }
 }
 
 /// Trait implemented by output consumers (desktop preview, Windows virtual camera, etc.).

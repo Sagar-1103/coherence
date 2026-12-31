@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.graphics.Rect
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -107,6 +108,17 @@ internal class CoherenceStreamer(
   private var torchEnabled = false
   @Volatile private var mirrorEnabled = false
   @Volatile private var rotationOffset = 0
+  @Volatile private var orientationLock = "auto"
+  @Volatile private var zoomRatio = 1.0f
+  @Volatile private var maxZoom = 1.0f
+  @Volatile private var exposureEv = 0
+  @Volatile private var exposureMin = 0
+  @Volatile private var exposureMax = 0
+  @Volatile private var activeSensorRect: Rect? = null
+  @Volatile private var supportsVideoStab = false
+  @Volatile private var supportsFastNr = false
+  @Volatile private var supportsFastEdge = false
+  @Volatile private var authPin: String? = null
   @Volatile private var currentSensorOrientation = 90
   @Volatile private var deviceRotationDegrees = 0
   @Volatile private var currentStreamRotation = 90
@@ -329,6 +341,78 @@ internal class CoherenceStreamer(
     emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
   }
 
+  fun setOrientationLock(mode: String) {
+    val normalized = when (mode.lowercase()) {
+      "portrait", "landscape", "auto" -> mode.lowercase()
+      else -> "auto"
+    }
+    orientationLock = normalized
+    updateComputedRotation(sendIfChanged = streaming.get())
+    if (clientSocket != null) {
+      sendTelemetry()
+    }
+    emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
+  }
+
+  fun setZoom(ratio: Float) {
+    val clamped = ratio.coerceIn(1.0f, maxZoom.coerceAtLeast(1.0f))
+    zoomRatio = clamped
+    if (streaming.get()) {
+      cameraHandler?.post {
+        try {
+          val builder = captureBuilder ?: return@post
+          applyZoomAndExposure(builder)
+          val req = builder.build()
+          captureSession?.setRepeatingRequest(req, null, cameraHandler)
+        } catch (_: Exception) {}
+      }
+    }
+    if (clientSocket != null) {
+      sendTelemetry()
+    }
+    emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
+  }
+
+  fun setExposure(ev: Int) {
+    val clamped = if (exposureMax > exposureMin) ev.coerceIn(exposureMin, exposureMax) else 0
+    exposureEv = clamped
+    if (streaming.get()) {
+      cameraHandler?.post {
+        try {
+          val builder = captureBuilder ?: return@post
+          applyZoomAndExposure(builder)
+          val req = builder.build()
+          captureSession?.setRepeatingRequest(req, null, cameraHandler)
+        } catch (_: Exception) {}
+      }
+    }
+    if (clientSocket != null) {
+      sendTelemetry()
+    }
+    emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
+  }
+
+  fun triggerFocus() {
+    if (!streaming.get()) return
+    cameraHandler?.post {
+      try {
+        val builder = captureBuilder ?: return@post
+        val session = captureSession ?: return@post
+        builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+        builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+        session.capture(builder.build(), null, cameraHandler)
+        builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+        session.setRepeatingRequest(builder.build(), null, cameraHandler)
+      } catch (_: Exception) {}
+    }
+  }
+
+  fun setAuthPin(pin: String?) {
+    val clean = pin?.trim()?.takeIf { it.isNotEmpty() }
+    authPin = clean
+    emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
+  }
+
   fun setQuality(width: Int, height: Int, fps: Int, bitrateBps: Int) {
     if (!streaming.get()) {
       streamWidth = width
@@ -481,6 +565,7 @@ internal class CoherenceStreamer(
               put("charging", charging)
               put("streaming", streaming.get())
               put("connected", clientSocket != null)
+              put("auth_required", !authPin.isNullOrEmpty())
             }.toString().toByteArray(Charsets.UTF_8)
             val reply = DatagramPacket(replyBytes, replyBytes.size, pkt.address, pkt.port)
             sock.send(reply)
@@ -523,21 +608,25 @@ internal class CoherenceStreamer(
     cameraHandler = null
   }
 
-  private fun createEncoderFormat(strictLowLatency: Boolean): MediaFormat {
+  private fun createEncoderFormat(profile: Int?): MediaFormat {
     return MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, streamWidth, streamHeight).apply {
       setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
       setInteger(MediaFormat.KEY_BIT_RATE, streamBitrate)
       setInteger(MediaFormat.KEY_FRAME_RATE, streamFps)
-      setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+      setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3)
       setInteger(MediaFormat.KEY_PRIORITY, 0)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+        setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+        setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+      }
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
       }
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
         setInteger(MediaFormat.KEY_LATENCY, 1)
       }
-      if (strictLowLatency) {
-        setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+      if (profile != null) {
+        setInteger(MediaFormat.KEY_PROFILE, profile)
         setInteger(
           MediaFormat.KEY_LEVEL,
           if (streamWidth > 1280) {
@@ -556,11 +645,26 @@ internal class CoherenceStreamer(
 
   private fun startMediaCodec() {
     val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-    try {
-      codec.configure(createEncoderFormat(strictLowLatency = true), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-    } catch (_: Exception) {
-      codec.reset()
-      codec.configure(createEncoderFormat(strictLowLatency = false), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+    // Prefer Baseline for zero-reordering hardware encode & fast OpenH264 software decode.
+    val candidates = listOf<Int?>(
+      MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline,
+      MediaCodecInfo.CodecProfileLevel.AVCProfileMain,
+      null
+    )
+    var configured = false
+    for (profile in candidates) {
+      try {
+        codec.configure(createEncoderFormat(profile), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        configured = true
+        break
+      } catch (_: Exception) {
+        try {
+          codec.reset()
+        } catch (_: Exception) {}
+      }
+    }
+    if (!configured) {
+      codec.configure(createEncoderFormat(null), null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
     }
     encoderSurface = codec.createInputSurface()
     codec.start()
@@ -644,8 +748,8 @@ internal class CoherenceStreamer(
 
   private fun enqueueVideoPacket(isKeyFrame: Boolean, bytes: ByteArray) {
     val pkt = OutboundPacket(isVideo = true, isKeyFrame = isKeyFrame, bytes = bytes)
-    // Reserve headroom in sendQueue so control/Pong/Telemetry packets are never crowded out.
-    if (sendQueue.size < 10 && sendQueue.offer(pkt)) {
+    // Bound outbound video queue tightly (~3 frames) so TCP/Wi-Fi spikes never accumulate stale lag.
+    if (sendQueue.size < 4 && sendQueue.offer(pkt)) {
       return
     }
     if (isKeyFrame) {
@@ -686,9 +790,34 @@ internal class CoherenceStreamer(
 
     val chars = manager.getCameraCharacteristics(cameraId)
     currentSensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: if (facing == "front") 270 else 90
+    activeSensorRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+    maxZoom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.upper ?: 1.0f
+    } else {
+      chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1.0f
+    }.coerceAtLeast(1.0f)
+    zoomRatio = zoomRatio.coerceIn(1.0f, maxZoom)
+    val aeRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+    if (aeRange != null && aeRange.upper > aeRange.lower) {
+      exposureMin = aeRange.lower
+      exposureMax = aeRange.upper
+      exposureEv = exposureEv.coerceIn(exposureMin, exposureMax)
+    } else {
+      exposureMin = 0
+      exposureMax = 0
+      exposureEv = 0
+    }
+    val stabModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+    supportsVideoStab = stabModes?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF) == true
+    val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+    supportsFastNr = nrModes?.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) == true
+    val edgeModes = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+    supportsFastEdge = edgeModes?.contains(CaptureRequest.EDGE_MODE_FAST) == true
+
     updateComputedRotation(sendIfChanged = false)
     if (streaming.get() && clientOut != null) {
       sendVideoConfig()
+      sendTelemetry()
     }
     val bestRange = pickBestFpsRange(chars, streamFps)
 
@@ -734,6 +863,29 @@ internal class CoherenceStreamer(
     startCaptureSession(device, range)
   }
 
+  private fun applyZoomAndExposure(builder: CaptureRequest.Builder) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && maxZoom > 1.01f) {
+      builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio.coerceIn(1.0f, maxZoom))
+    } else {
+      val rect = activeSensorRect
+      if (rect != null && zoomRatio > 1.01f) {
+        val cropW = (rect.width() / zoomRatio).toInt().coerceAtLeast(16)
+        val cropH = (rect.height() / zoomRatio).toInt().coerceAtLeast(16)
+        val cx = rect.centerX()
+        val cy = rect.centerY()
+        builder.set(
+          CaptureRequest.SCALER_CROP_REGION,
+          Rect(cx - cropW / 2, cy - cropH / 2, cx + cropW / 2, cy + cropH / 2)
+        )
+      } else if (rect != null) {
+        builder.set(CaptureRequest.SCALER_CROP_REGION, rect)
+      }
+    }
+    if (exposureMax > exposureMin) {
+      builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, exposureEv.coerceIn(exposureMin, exposureMax))
+    }
+  }
+
   private fun startCaptureSession(device: CameraDevice, fpsRange: Range<Int>) {
     val encSurf = encoderSurface ?: return
     val surfaces = mutableListOf(encSurf)
@@ -747,6 +899,17 @@ internal class CoherenceStreamer(
         surfaces.forEach { addTarget(it) }
         set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
         set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+        if (supportsVideoStab) {
+          // Keep EIS disabled to avoid multi-frame ISP lookahead buffering latency.
+          set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+        }
+        if (supportsFastNr) {
+          set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+        }
+        if (supportsFastEdge) {
+          set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+        }
+        applyZoomAndExposure(this)
         if (torchEnabled && activeFacing == "back") {
           set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
         }
@@ -811,17 +974,52 @@ internal class CoherenceStreamer(
 
   private fun handleClient(sock: Socket, clientId: Long) {
     val out: OutputStream
+    val input: DataInputStream
     try {
       sock.tcpNoDelay = true
       sock.keepAlive = true
       sock.soTimeout = 14_000
-      sock.sendBufferSize = 262_144
+      sock.sendBufferSize = 65_536
       out = sock.getOutputStream()
+      input = DataInputStream(BufferedInputStream(sock.getInputStream()))
     } catch (_: Exception) {
       try {
         sock.close()
       } catch (_: Exception) {}
       return
+    }
+
+    val expectedPin = authPin
+    val isLoopback = sock.inetAddress?.isLoopbackAddress == true
+    if (!expectedPin.isNullOrEmpty() && !isLoopback) {
+      try {
+        val firstPkt = Protocol.readPacket(input)
+        val ok = if (firstPkt != null && firstPkt.type == Protocol.MSG_HELLO) {
+          val obj = JSONObject(String(firstPkt.payload, Charsets.UTF_8))
+          obj.optString("token") == expectedPin
+        } else {
+          false
+        }
+        if (!ok) {
+          val rejJson = JSONObject().apply {
+            put("version", Protocol.PROTOCOL_VERSION)
+            put("device_name", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+            put("token", "REJECTED")
+          }.toString().toByteArray(Charsets.UTF_8)
+          Protocol.writePacket(out, Protocol.MSG_HELLO, 0, nowUs(), rejJson)
+          try {
+            sock.shutdownOutput()
+            Thread.sleep(80)
+          } catch (_: Exception) {}
+          sock.close()
+          return
+        }
+      } catch (_: Exception) {
+        try {
+          sock.close()
+        } catch (_: Exception) {}
+        return
+      }
     }
 
     synchronized(clientLock) {
@@ -867,7 +1065,6 @@ internal class CoherenceStreamer(
     }
 
     try {
-      val input = DataInputStream(BufferedInputStream(sock.getInputStream()))
       while (listening.get() && activeClientId.get() == clientId) {
         val pkt = Protocol.readPacket(input) ?: break
         when (pkt.type) {
@@ -902,8 +1099,14 @@ internal class CoherenceStreamer(
   private fun startOrientationListener() {
     if (orientationListener != null) return
     val listener = object : OrientationEventListener(context) {
+      private var candidateRotation = deviceRotationDegrees
+      private var candidateSinceMs = 0L
+
       override fun onOrientationChanged(orientation: Int) {
-        if (orientation == ORIENTATION_UNKNOWN) return
+        if (orientation == ORIENTATION_UNKNOWN) {
+          candidateSinceMs = 0L
+          return
+        }
         // Apply +/-15 deg hysteresis around boundaries so slightly tilted phones stay steady.
         val current = deviceRotationDegrees
         val snapped = when (current) {
@@ -932,8 +1135,25 @@ internal class CoherenceStreamer(
             else -> 90
           }
         }
-        if (snapped != deviceRotationDegrees) {
+        if (snapped == deviceRotationDegrees) {
+          candidateRotation = snapped
+          candidateSinceMs = 0L
+          return
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (snapped != candidateRotation) {
+          candidateRotation = snapped
+          candidateSinceMs = now
+          return
+        }
+        if (candidateSinceMs == 0L) {
+          candidateSinceMs = now
+          return
+        }
+        // Require the new orientation to hold steady for 280ms before rotating the stream.
+        if (now - candidateSinceMs >= 280L) {
           deviceRotationDegrees = snapped
+          candidateSinceMs = 0L
           updateComputedRotation(sendIfChanged = streaming.get())
         }
       }
@@ -953,10 +1173,15 @@ internal class CoherenceStreamer(
   }
 
   private fun updateComputedRotation(sendIfChanged: Boolean): Boolean {
+    val devDeg = when (orientationLock) {
+      "portrait" -> 0
+      "landscape" -> 90
+      else -> deviceRotationDegrees
+    }
     val base = if (activeFacing == "front") {
-      (currentSensorOrientation + deviceRotationDegrees) % 360
+      (currentSensorOrientation + devDeg) % 360
     } else {
-      (currentSensorOrientation - deviceRotationDegrees + 360) % 360
+      (currentSensorOrientation - devDeg + 360) % 360
     }
     val next = (base + rotationOffset) % 360
     if (next != currentStreamRotation) {
@@ -976,6 +1201,7 @@ internal class CoherenceStreamer(
       put("fps", streamFps)
       put("codec", "h264")
       put("rotation", currentStreamRotation)
+      put("color_space", if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) "bt709" else "bt601")
     }.toString().toByteArray(Charsets.UTF_8)
     enqueueControlPacket(Protocol.MSG_VIDEO_CONFIG, nowUs(), cfgJson)
   }
@@ -996,7 +1222,11 @@ internal class CoherenceStreamer(
         "switch_camera" -> switchCamera(if (obj.isNull("facing")) null else obj.optString("facing"))
         "set_torch" -> setTorch(obj.optBoolean("enabled", false))
         "set_mirror" -> setMirror(obj.optBoolean("enabled", false))
+        "set_zoom" -> setZoom(obj.optDouble("ratio", 1.0).toFloat())
+        "set_exposure" -> setExposure(obj.optInt("ev", 0))
+        "trigger_focus" -> triggerFocus()
         "set_rotation" -> setRotationOffset(obj.optInt("degrees", 0))
+        "set_orientation_lock" -> setOrientationLock(obj.optString("mode", "auto"))
         "set_quality" -> {
           val w = obj.optInt("width", streamWidth)
           val h = obj.optInt("height", streamHeight)
@@ -1059,19 +1289,36 @@ internal class CoherenceStreamer(
     }
   }
 
+  private fun isThermallyThrottled(): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+    return try {
+      val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+      pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
+    } catch (_: Exception) {
+      false
+    }
+  }
+
   private fun sendTelemetry() {
     try {
       val (pct, charging) = readBatterySnapshot()
       val isStreaming = streaming.get()
+      val thermal = isThermallyThrottled()
       val json = JSONObject().apply {
         put("battery_percent", pct ?: JSONObject.NULL)
         put("charging", charging)
-        put("thermal_warning", false)
+        put("thermal_warning", thermal)
         put("active_lens", activeFacing)
         put("actual_fps", if (isStreaming) streamFps.toDouble() else 0.0)
         put("streaming", isStreaming)
         put("mirror", mirrorEnabled)
         put("rotation_offset", rotationOffset)
+        put("zoom_ratio", zoomRatio.toDouble())
+        put("max_zoom", maxZoom.toDouble())
+        put("exposure_ev", exposureEv)
+        put("exposure_min", exposureMin)
+        put("exposure_max", exposureMax)
+        put("orientation_lock", orientationLock)
       }.toString().toByteArray(Charsets.UTF_8)
       enqueueControlPacket(Protocol.MSG_TELEMETRY, nowUs(), json)
     } catch (_: Exception) {}
@@ -1104,6 +1351,14 @@ internal class CoherenceStreamer(
       "activeLens" to activeFacing,
       "mirror" to mirrorEnabled,
       "rotationOffset" to rotationOffset,
+      "orientationLock" to orientationLock,
+      "zoomRatio" to zoomRatio.toDouble(),
+      "maxZoom" to maxZoom.toDouble(),
+      "exposureEv" to exposureEv,
+      "exposureMin" to exposureMin,
+      "exposureMax" to exposureMax,
+      "thermalWarning" to isThermallyThrottled(),
+      "authPin" to authPin,
       "error" to error
     )
   }

@@ -20,6 +20,7 @@ pub struct DiscoveredDevice {
     pub charging: Option<bool>,
     pub streaming: bool,
     pub connected: bool,
+    pub auth_required: bool,
     pub rtt_ms: u32,
 }
 
@@ -249,6 +250,7 @@ async fn discover_wifi_devices_internal(
                     charging: ann.charging,
                     streaming: ann.streaming,
                     connected: ann.connected,
+                    auth_required: ann.auth_required,
                     rtt_ms,
                 });
             }
@@ -316,6 +318,7 @@ Wireless LAN adapter Wi-Fi:
                 charging: Some(false),
                 streaming: false,
                 connected: false,
+                auth_required: false,
             };
             let bytes = serde_json::to_vec(&reply).unwrap();
             responder.send_to(&bytes, peer).await.unwrap();

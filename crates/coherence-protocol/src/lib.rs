@@ -166,6 +166,10 @@ pub struct ResolutionOption {
     pub fps: u32,
 }
 
+fn default_color_space() -> String {
+    "bt601".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VideoConfig {
     pub width: u32,
@@ -174,6 +178,8 @@ pub struct VideoConfig {
     pub codec: String,
     #[serde(default)]
     pub rotation: u16,
+    #[serde(default = "default_color_space")]
+    pub color_space: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -191,8 +197,15 @@ pub enum ControlCommand {
     SetZoom {
         ratio: f32,
     },
+    SetExposure {
+        ev: i32,
+    },
+    TriggerFocus,
     SetRotation {
         degrees: u16,
+    },
+    SetOrientationLock {
+        mode: String,
     },
     SetQuality {
         width: u32,
@@ -210,7 +223,7 @@ pub enum ControlCommand {
     RequestIdr,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct TelemetryMessage {
     pub battery_percent: Option<u8>,
     pub charging: Option<bool>,
@@ -224,6 +237,18 @@ pub struct TelemetryMessage {
     pub mirror: Option<bool>,
     #[serde(default)]
     pub rotation_offset: Option<u16>,
+    #[serde(default)]
+    pub zoom_ratio: Option<f32>,
+    #[serde(default)]
+    pub max_zoom: Option<f32>,
+    #[serde(default)]
+    pub exposure_ev: Option<i32>,
+    #[serde(default)]
+    pub exposure_min: Option<i32>,
+    #[serde(default)]
+    pub exposure_max: Option<i32>,
+    #[serde(default)]
+    pub orientation_lock: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -244,6 +269,8 @@ pub struct DiscoveryAnnouncement {
     pub streaming: bool,
     #[serde(default)]
     pub connected: bool,
+    #[serde(default)]
+    pub auth_required: bool,
 }
 
 #[cfg(feature = "tokio")]

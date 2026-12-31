@@ -5,6 +5,7 @@ interface VideoPreviewProps {
   active: boolean;
   rotationOffset?: number;
   mirror?: boolean;
+  colorSpace?: string;
   className?: string;
 }
 
@@ -25,13 +26,14 @@ varying vec2 vTex;
 uniform sampler2D texY;
 uniform sampler2D texU;
 uniform sampler2D texV;
+uniform float uBt709;
 void main() {
-  float y = (texture2D(texY, vTex).r - 0.0625) * 1.1643;
+  float y = (texture2D(texY, vTex).r - 0.0625) * 1.16438;
   float u = texture2D(texU, vTex).r - 0.5;
   float v = texture2D(texV, vTex).r - 0.5;
-  float r = y + 1.5958 * v;
-  float g = y - 0.39173 * u - 0.81290 * v;
-  float b = y + 2.017 * u;
+  float r = y + mix(1.5958, 1.7927, uBt709) * v;
+  float g = y - mix(0.39173, 0.2132, uBt709) * u - mix(0.81290, 0.5329, uBt709) * v;
+  float b = y + mix(2.017, 2.1124, uBt709) * u;
   gl_FragColor = vec4(clamp(vec3(r, g, b), 0.0, 1.0), 1.0);
 }
 `;
@@ -51,6 +53,7 @@ interface GlContextState {
   texU: WebGLTexture;
   texV: WebGLTexture;
   mirrorLoc: WebGLUniformLocation | null;
+  bt709Loc: WebGLUniformLocation | null;
   width: number;
   height: number;
   appliedRot: number;
@@ -109,7 +112,9 @@ function initWebGl(canvas: HTMLCanvasElement): GlContextState | null {
   if (!texY || !texU || !texV) return null;
 
   const mirrorLoc = gl.getUniformLocation(prog, "uMirror");
+  const bt709Loc = gl.getUniformLocation(prog, "uBt709");
   gl.uniform1f(mirrorLoc, 1.0);
+  gl.uniform1f(bt709Loc, 1.0);
   gl.uniform1i(gl.getUniformLocation(prog, "texY"), 0);
   gl.uniform1i(gl.getUniformLocation(prog, "texU"), 1);
   gl.uniform1i(gl.getUniformLocation(prog, "texV"), 2);
@@ -122,6 +127,7 @@ function initWebGl(canvas: HTMLCanvasElement): GlContextState | null {
     texU,
     texV,
     mirrorLoc,
+    bt709Loc,
     width: 0,
     height: 0,
     appliedRot: 0,
@@ -156,23 +162,26 @@ export function VideoPreview({
   active,
   rotationOffset = 0,
   mirror = false,
+  colorSpace = "bt709",
   className,
 }: VideoPreviewProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rotationOffsetRef = useRef(rotationOffset);
   const mirrorRef = useRef(mirror);
+  const bt709Ref = useRef(colorSpace !== "bt601");
   const streamRotRef = useRef(0);
   const glStateRef = useRef<GlContextState | null>(null);
 
   rotationOffsetRef.current = rotationOffset;
   mirrorRef.current = mirror;
+  bt709Ref.current = colorSpace !== "bt601";
 
   useEffect(() => {
     const glState = glStateRef.current;
     if (!glState || glState.width === 0 || glState.height === 0) return;
 
     const totalRot = normalizeRotation(streamRotRef.current + rotationOffset);
-    const { gl, vbo, mirrorLoc, width, height } = glState;
+    const { gl, vbo, mirrorLoc, bt709Loc, width, height } = glState;
     const canvas = canvasRef.current;
     if (!canvas) return;
 
@@ -189,8 +198,9 @@ export function VideoPreview({
       glState.appliedRot = totalRot;
     }
     gl.uniform1f(mirrorLoc, mirror ? -1.0 : 1.0);
+    gl.uniform1f(bt709Loc, bt709Ref.current ? 1.0 : 0.0);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-  }, [rotationOffset, mirror]);
+  }, [rotationOffset, mirror, colorSpace]);
 
   useEffect(() => {
     if (!active) return;
@@ -242,7 +252,7 @@ export function VideoPreview({
             const dispW = totalRot === 90 || totalRot === 270 ? height : width;
             const dispH = totalRot === 90 || totalRot === 270 ? width : height;
 
-            const { gl, vbo, texY, texU, texV, mirrorLoc } = glState;
+            const { gl, vbo, texY, texU, texV, mirrorLoc, bt709Loc } = glState;
             const sameTexSize = glState.width === width && glState.height === height;
             if (canvas.width !== dispW || canvas.height !== dispH) {
               canvas.width = dispW;
@@ -262,6 +272,7 @@ export function VideoPreview({
             glState.height = height;
 
             gl.uniform1f(mirrorLoc, mirrorRef.current ? -1.0 : 1.0);
+            gl.uniform1f(bt709Loc, bt709Ref.current ? 1.0 : 0.0);
             gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
           })
           .catch(() => {})

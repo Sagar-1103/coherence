@@ -11,6 +11,7 @@ export interface DiscoveredDevice {
   charging: boolean | null;
   streaming: boolean;
   connected: boolean;
+  auth_required?: boolean;
   rtt_ms: number;
 }
 

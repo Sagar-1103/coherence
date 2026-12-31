@@ -23,6 +23,14 @@ export interface StreamStatus {
   activeLens: "front" | "back";
   mirror?: boolean;
   rotationOffset?: number;
+  orientationLock?: "auto" | "portrait" | "landscape";
+  zoomRatio?: number;
+  maxZoom?: number;
+  exposureEv?: number;
+  exposureMin?: number;
+  exposureMax?: number;
+  thermalWarning?: boolean;
+  authPin?: string | null;
   error?: string | null;
 }
 
@@ -44,6 +52,11 @@ interface CoherenceStreamNativeModule {
   setTorch(enabled: boolean): Promise<void>;
   setMirror(enabled: boolean): Promise<void>;
   setRotationOffset(degrees: number): Promise<void>;
+  setOrientationLock(mode: "auto" | "portrait" | "landscape"): Promise<void>;
+  setZoom(ratio: number): Promise<void>;
+  setExposure(ev: number): Promise<void>;
+  triggerFocus(): Promise<void>;
+  setAuthPin(pin: string | null): Promise<void>;
   requestIdr(): Promise<void>;
   setQuality(options?: StreamOptions): Promise<void>;
   getStatus(): StreamStatus;
