@@ -82,6 +82,10 @@ class CoherenceStreamModule : Module() {
       StreamerRegistry.active?.setTorch(enabled)
     }
 
+    AsyncFunction("setPaused") { paused: Boolean ->
+      StreamerRegistry.active?.setPaused(paused)
+    }
+
     AsyncFunction("setMirror") { enabled: Boolean ->
       ensureStreamer().setMirror(enabled)
     }

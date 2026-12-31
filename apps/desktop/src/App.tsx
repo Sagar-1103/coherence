@@ -21,6 +21,7 @@ import {
   EyeOffIcon,
   FlipCameraIcon,
   FocusIcon,
+  LockIcon,
   MicIcon,
   MicOffIcon,
   MirrorIcon,
@@ -1266,6 +1267,11 @@ interface StreamStats {
   audio_source: AudioSourceMode;
   codec: "h264" | "hevc";
   paused: boolean;
+  torch_enabled: boolean;
+  target_width?: number | null;
+  target_height?: number | null;
+  target_fps?: number | null;
+  target_bitrate_bps?: number | null;
   wifi_ip: string | null;
   wifi_port: number | null;
   supported_resolutions?: ResolutionOption[];
@@ -1356,6 +1362,11 @@ function App() {
     audio_source: "camcorder",
     codec: "h264",
     paused: false,
+    torch_enabled: false,
+    target_width: null,
+    target_height: null,
+    target_fps: null,
+    target_bitrate_bps: null,
     wifi_ip: null,
     wifi_port: null,
   });
@@ -1425,9 +1436,17 @@ function App() {
   const [vcamNotice, setVcamNotice] = useState<string | null>(null);
   const [qrPairing, setQrPairing] = useState<PairingSessionInfo | null>(null);
   const [qrBusy, setQrBusy] = useState(false);
+  const [pinPrompt, setPinPrompt] = useState<{
+    address: string;
+    deviceName: string;
+  } | null>(null);
   const tuneButtonRef = useRef<HTMLButtonElement | null>(null);
+  const pinModalInputRef = useRef<HTMLInputElement | null>(null);
   const wifiScanInFlightRef = useRef(false);
   const wifiAddressEditedRef = useRef(Boolean(initialPrefs.wifiAddress));
+  const wifiAddressRef = useRef(wifiAddress);
+  wifiAddressRef.current = wifiAddress;
+  const lastRemoteQualityRef = useRef<string | null>(null);
   const connectToWifiRef = useRef<(address: string, explicitPin?: string) => Promise<void>>(
     async () => {}
   );
@@ -1565,6 +1584,58 @@ function App() {
       setStatus(event.payload.status);
       setStats(event.payload.stats);
       setMirror(event.payload.stats.mirror);
+      setTorchOn(Boolean(event.payload.stats.torch_enabled));
+      if (event.payload.status === "connected") {
+        setPinPrompt(null);
+        setPaused(Boolean(event.payload.stats.paused));
+      }
+      const { target_width, target_height, target_fps, target_bitrate_bps } =
+        event.payload.stats;
+      if (
+        event.payload.status === "connected" &&
+        target_width &&
+        target_height &&
+        target_fps &&
+        target_bitrate_bps
+      ) {
+        const sig = `${target_width}x${target_height}@${target_fps}:${target_bitrate_bps}`;
+        if (lastRemoteQualityRef.current !== sig) {
+          lastRemoteQualityRef.current = sig;
+          const matchedPreset = QUALITY_ORDER.find((id) => {
+            const p = QUALITY_PRESETS[id];
+            return (
+              p.width === target_width &&
+              p.height === target_height &&
+              p.fps === target_fps &&
+              p.bitrate_bps === target_bitrate_bps
+            );
+          });
+          setCustomQuality({
+            width: target_width,
+            height: target_height,
+            fps: target_fps,
+            bitrate_bps: target_bitrate_bps,
+          });
+          setQuality(matchedPreset ?? "custom");
+        }
+      } else if (event.payload.status === "idle") {
+        lastRemoteQualityRef.current = null;
+      }
+      if (
+        typeof event.payload.status === "object" &&
+        "error" in event.payload.status &&
+        event.payload.status.error.toLowerCase().includes("pin")
+      ) {
+        const addr = wifiAddressRef.current.trim();
+        if (addr) {
+          setPinPrompt((prev) =>
+            prev ?? {
+              address: addr,
+              deviceName: event.payload.stats.device_name ?? addr,
+            }
+          );
+        }
+      }
       if (event.payload.status === "idle" || !event.payload.stats.streaming) {
         setTorchOn(false);
         setPaused(false);
@@ -1621,6 +1692,28 @@ function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [qrPairing, status, connectTab]);
+
+  useEffect(() => {
+    if (!pinPrompt) return;
+    if (isConnected || isReconnecting || connectTab !== "wifi" || qrPairing) {
+      setPinPrompt(null);
+      return;
+    }
+    const raf = window.requestAnimationFrame(() => {
+      pinModalInputRef.current?.focus();
+      pinModalInputRef.current?.select();
+    });
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setPinPrompt(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [pinPrompt, isConnected, isReconnecting, connectTab, qrPairing]);
 
   useEffect(() => {
     if (!isTauriRuntime() || isConnected || connectTab !== "wifi") return;
@@ -1690,6 +1783,7 @@ function App() {
     }
     wifiAddressEditedRef.current = false;
     setWifiAddress(trimmed);
+    setPinPrompt(null);
     setConnectingWifiAddress(trimmed);
     setStatus("connecting");
     try {
@@ -1699,8 +1793,15 @@ function App() {
         token: pinValue.length > 0 ? pinValue : null,
       });
     } catch (e) {
+      const msg = String(e);
       setStatus("idle");
-      setActionError(String(e));
+      setActionError(msg);
+      if (msg.toLowerCase().includes("pin")) {
+        setPinPrompt({
+          address: trimmed,
+          deviceName: selectedWifiDevice?.device_name ?? trimmed,
+        });
+      }
     } finally {
       setConnectingWifiAddress(null);
     }
@@ -1715,6 +1816,7 @@ function App() {
       return;
     }
     setActionError(null);
+    setPinPrompt(null);
     setQrBusy(true);
     try {
       const info = await invoke<PairingSessionInfo>("start_pairing_qr");
@@ -1726,9 +1828,45 @@ function App() {
     }
   }
 
+  function handleSelectRadarDevice(device: DiscoveredDevice) {
+    const addr = `${device.ip}:${device.port}`;
+    wifiAddressEditedRef.current = false;
+    setWifiAddress(addr);
+    setActionError(null);
+    if (device.auth_required && wifiPin.trim().length === 0) {
+      setPinPrompt({
+        address: addr,
+        deviceName: device.device_name,
+      });
+      return;
+    }
+    void connectToWifiAddress(addr);
+  }
+
   async function handleConnectWifi(e: React.FormEvent) {
     e.preventDefault();
+    const trimmed = wifiAddress.trim();
+    if (
+      selectedWifiDevice?.auth_required &&
+      wifiPin.trim().length === 0 &&
+      trimmed.length > 0
+    ) {
+      setActionError(null);
+      setPinPrompt({
+        address: trimmed,
+        deviceName: selectedWifiDevice.device_name,
+      });
+      return;
+    }
     await connectToWifiAddress(wifiAddress);
+  }
+
+  async function handleSubmitPinPrompt(e: React.FormEvent) {
+    e.preventDefault();
+    if (!pinPrompt) return;
+    const cleanPin = wifiPin.trim();
+    if (cleanPin.length < 4) return;
+    await connectToWifiAddress(pinPrompt.address, cleanPin);
   }
 
   async function handleDisconnect() {
@@ -1799,6 +1937,7 @@ function App() {
   async function handleQualityPresetChange(next: Exclude<QualityPreset, "custom">) {
     setQuality(next);
     const preset = QUALITY_PRESETS[next];
+    lastRemoteQualityRef.current = `${preset.width}x${preset.height}@${preset.fps}:${preset.bitrate_bps}`;
     setCustomQuality({
       width: preset.width,
       height: preset.height,
@@ -1819,6 +1958,7 @@ function App() {
 
   async function handleCustomQualityChange(next: QualityConfig) {
     setQuality("custom");
+    lastRemoteQualityRef.current = `${next.width}x${next.height}@${next.fps}:${next.bitrate_bps}`;
     setCustomQuality(next);
     if (!isTauriRuntime() || !isConnected) return;
     await invoke("send_control", {
@@ -1829,6 +1969,15 @@ function App() {
         fps: next.fps,
         bitrate_bps: next.bitrate_bps,
       },
+    });
+  }
+
+  async function handleTogglePaused(force?: boolean) {
+    const next = force ?? !paused;
+    setPaused(next);
+    if (!isTauriRuntime() || !isConnected) return;
+    await invoke("send_control", {
+      cmd: { cmd: "set_paused", paused: next },
     });
   }
 
@@ -1948,6 +2097,7 @@ function App() {
     (typeof status === "object" && "error" in status ? status.error : null);
   const showPinInput = Boolean(
     selectedWifiDevice?.auth_required ||
+      wifiAddress.trim().length > 0 ||
       wifiPin.length > 0 ||
       (errorText && errorText.toLowerCase().includes("pin"))
   );
@@ -2152,6 +2302,80 @@ function App() {
                 </span>
               </div>
             </div>
+          ) : pinPrompt ? (
+            <div className="qr-overlay" role="dialog" aria-modal="true" aria-label="Enter Wi-Fi PIN">
+              <form className="pin-modal-card" onSubmit={(e) => void handleSubmitPinPrompt(e)}>
+                <div className="qr-card-head">
+                  <span className="pin-modal-title-row">
+                    <span className="pin-modal-icon-badge" aria-hidden="true">
+                      <LockIcon size={14} />
+                    </span>
+                    <span className="qr-card-title">Enter Wi-Fi PIN</span>
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-soft btn-circle qr-close-btn"
+                    onClick={() => setPinPrompt(null)}
+                    aria-label="Cancel PIN prompt"
+                  >
+                    <CloseIcon size={13} />
+                  </button>
+                </div>
+
+                <p className="pin-modal-sub">
+                  Enter the PIN shown on <strong>{pinPrompt.deviceName}</strong> ({pinPrompt.address}).
+                </p>
+
+                <input
+                  ref={pinModalInputRef}
+                  id="wifi-pin-modal"
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={8}
+                  value={wifiPin}
+                  onChange={(e) => {
+                    const digits = e.currentTarget.value.replace(/[^0-9]/g, "");
+                    setActionError(null);
+                    setWifiPin(digits);
+                  }}
+                  placeholder="••••••"
+                  aria-label="Wi-Fi pairing PIN"
+                  autoComplete="off"
+                  className={`pin-modal-input${
+                    errorText && errorText.toLowerCase().includes("pin")
+                      ? " pin-modal-input-error"
+                      : ""
+                  }`}
+                />
+
+                {errorText && errorText.toLowerCase().includes("pin") ? (
+                  <p className="pin-modal-error" role="alert">
+                    {errorText}. Check Settings → Connection PIN on your phone.
+                  </p>
+                ) : (
+                  <span className="qr-card-meta">
+                    Visible on Coherence Mobile standby or Settings → Connection PIN
+                  </span>
+                )}
+
+                <div className="pin-modal-actions">
+                  <button
+                    type="button"
+                    className="btn pin-modal-cancel"
+                    onClick={() => setPinPrompt(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn pin-modal-submit"
+                    disabled={isConnecting || wifiPin.trim().length < 4}
+                  >
+                    {isConnecting ? "Connecting…" : "Connect"}
+                  </button>
+                </div>
+              </form>
+            </div>
           ) : showWifiRadar ? (
             <WifiRadar
               devices={wifiDevices}
@@ -2163,9 +2387,7 @@ function App() {
                   setSweepActive(false);
                 }
               }}
-              onSelectDevice={(device) =>
-                void connectToWifiAddress(`${device.ip}:${device.port}`)
-              }
+              onSelectDevice={handleSelectRadarDevice}
             />
           ) : isReconnecting ? (
             <div className="stage-message">
@@ -2248,7 +2470,7 @@ function App() {
                   <button
                     type="button"
                     className="btn stage-start-btn"
-                    onClick={() => setPaused(false)}
+                    onClick={() => void handleTogglePaused(false)}
                   >
                     Resume Video
                   </button>
@@ -2378,22 +2600,46 @@ function App() {
                     )}
                 </div>
                 {showPinInput && (
-                  <input
-                    id="wifi-pin"
-                    name="wifiPin"
-                    type="text"
-                    inputMode="numeric"
-                    maxLength={8}
-                    className="ip-input pin-input"
-                    value={wifiPin}
-                    onChange={(e) => {
-                      setActionError(null);
-                      setWifiPin(e.currentTarget.value);
-                    }}
-                    placeholder="PIN"
-                    aria-label="Wi-Fi pairing PIN"
-                    autoComplete="off"
-                  />
+                  <div
+                    className={`pin-input-wrap${
+                      errorText && errorText.toLowerCase().includes("pin")
+                        ? " pin-input-wrap-error"
+                        : ""
+                    }`}
+                  >
+                    <LockIcon size={13} className="pin-input-icon" />
+                    <input
+                      id="wifi-pin"
+                      name="wifiPin"
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={8}
+                      className="ip-input pin-input"
+                      value={wifiPin}
+                      onChange={(e) => {
+                        const digits = e.currentTarget.value.replace(/[^0-9]/g, "");
+                        setActionError(null);
+                        setWifiPin(digits);
+                      }}
+                      placeholder="PIN"
+                      aria-label="Wi-Fi pairing PIN"
+                      autoComplete="off"
+                    />
+                    {wifiPin.length > 0 && (
+                      <button
+                        type="button"
+                        className="pin-clear-btn"
+                        onClick={() => {
+                          setActionError(null);
+                          setWifiPin("");
+                        }}
+                        aria-label="Clear PIN"
+                        title="Clear PIN"
+                      >
+                        <CloseIcon size={11} />
+                      </button>
+                    )}
+                  </div>
                 )}
                 <button
                   type="button"
@@ -2599,7 +2845,7 @@ function App() {
               <button
                 type="button"
                 className={`btn btn-circle ${paused ? "btn-primary" : "btn-soft"}`}
-                onClick={() => setPaused((v) => !v)}
+                onClick={() => void handleTogglePaused()}
                 aria-pressed={paused}
                 aria-label={paused ? "Resume video stream" : "Pause video on standby slate"}
                 title={paused ? "Resume video" : "Pause video (hold standby logo)"}

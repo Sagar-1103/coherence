@@ -503,14 +503,27 @@ body,
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
 }
 
+.radar-node-name-row {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  max-width: 152px;
+}
+
 .radar-node-name {
   font-size: 0.74rem;
   font-weight: 600;
   color: #F5F7F6;
-  max-width: 140px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.radar-node-lock {
+  flex-shrink: 0;
+  color: #F1D3D3;
+  opacity: 0.88;
 }
 
 .radar-node-sub {
@@ -1360,6 +1373,7 @@ input:focus-visible {
   .floating-popover,
   .quality-popover,
   .qr-card,
+  .pin-modal-card,
   .dock-panel-enter {
     animation-name: dockOpacityOnly;
   }
@@ -1402,12 +1416,166 @@ input:focus-visible {
   }
 }
 
+.pin-input-wrap {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background-color: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(11, 13, 12, 0.10);
+  border-radius: 13px;
+  padding: 4px 8px 4px 10px;
+  transition:
+    background-color 160ms var(--ease-out),
+    border-color 160ms var(--ease-out);
+}
+
+.pin-input-wrap:focus-within {
+  background-color: #FFFFFF;
+  border-color: rgba(11, 13, 12, 0.35);
+}
+
+.pin-input-wrap-error {
+  border-color: rgba(220, 38, 38, 0.55);
+}
+
+.pin-input-icon {
+  flex-shrink: 0;
+  color: #6E5B5B;
+}
+
 .pin-input {
-  width: 84px;
-  min-width: 84px;
+  width: 78px;
+  min-width: 78px;
   flex: 0 0 auto;
   text-align: center;
-  letter-spacing: 0.12em;
+  letter-spacing: 0.14em;
+  font-weight: 600;
+}
+
+.pin-clear-btn {
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 999px;
+  background-color: rgba(11, 13, 12, 0.08);
+  color: #4A3F3F;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  transition: background-color 140ms var(--ease-out);
+}
+
+.pin-clear-btn:hover {
+  background-color: rgba(11, 13, 12, 0.16);
+}
+
+.pin-modal-card {
+  width: min(330px, 100%);
+  padding: 18px 20px 20px;
+  border-radius: 20px;
+  background-color: rgba(24, 27, 26, 0.96);
+  border: 1px solid rgba(241, 211, 211, 0.14);
+  box-shadow: 0 22px 48px -12px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  text-align: center;
+  animation: qrCardIn 170ms var(--ease-out);
+}
+
+.pin-modal-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pin-modal-icon-badge {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background-color: rgba(241, 211, 211, 0.14);
+  color: #F1D3D3;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pin-modal-sub {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: rgba(241, 211, 211, 0.80);
+}
+
+.pin-modal-input {
+  width: 100%;
+  padding: 12px 14px;
+  border-radius: 13px;
+  border: 1px solid rgba(241, 211, 211, 0.22);
+  background-color: #0F1110;
+  color: #F5F7F6;
+  font: inherit;
+  font-size: 1.35rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.34em;
+  text-align: center;
+  outline: none;
+  transition: border-color 160ms var(--ease-out), background-color 160ms var(--ease-out);
+}
+
+.pin-modal-input:focus {
+  border-color: #F1D3D3;
+}
+
+.pin-modal-input::placeholder {
+  color: rgba(241, 211, 211, 0.28);
+  letter-spacing: 0.3em;
+}
+
+.pin-modal-input-error {
+  border-color: rgba(239, 68, 68, 0.8);
+}
+
+.pin-modal-error {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #FCA5A5;
+}
+
+.pin-modal-actions {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.pin-modal-cancel {
+  flex: 1;
+  background-color: rgba(241, 211, 211, 0.12);
+  color: #F1D3D3;
+  border: 1px solid rgba(241, 211, 211, 0.14);
+}
+
+.pin-modal-cancel:hover:not(:disabled) {
+  background-color: rgba(241, 211, 211, 0.18);
+}
+
+.pin-modal-submit {
+  flex: 1;
+  background-color: #F1D3D3;
+  color: #0B0D0C;
+  font-weight: 600;
+}
+
+.pin-modal-submit:hover:not(:disabled) {
+  background-color: #F8E7E7;
 }
 
 .tune-range {

@@ -112,8 +112,10 @@ internal class CoherenceStreamer(
   @Volatile private var clientOut: OutputStream? = null
   @Volatile private var spsPpsConfig: ByteArray? = null
   @Volatile private var dropUntilIdr = false
+  @Volatile private var lastAutoIdrMs = 0L
+  private val disconnectStopGeneration = AtomicLong(0)
 
-  private val sendQueue = ArrayBlockingQueue<OutboundPacket>(16)
+  private val sendQueue = ArrayBlockingQueue<OutboundPacket>(24)
 
   fun setCallbacks(
     statusListener: (Map<String, Any?>) -> Unit,
@@ -134,7 +136,8 @@ internal class CoherenceStreamer(
   private var streamBitrate = 2_500_000
   private var streamPort = Protocol.DEFAULT_PORT
   private var activeFacing = "back"
-  private var torchEnabled = false
+  @Volatile private var paused = false
+  @Volatile private var torchEnabled = false
   @Volatile private var mirrorEnabled = false
   @Volatile private var videoCodec = "h264"
   @Volatile private var audioSourceMode = "camcorder"
@@ -206,6 +209,8 @@ internal class CoherenceStreamer(
       return
     }
     activeClientId.incrementAndGet()
+    cancelDisconnectStop()
+    sendDisconnectNotice()
     closeClient()
     try {
       serverSocket?.close()
@@ -247,11 +252,43 @@ internal class CoherenceStreamer(
   fun disconnectClient() {
     if (clientSocket == null) return
     activeClientId.incrementAndGet()
+    cancelDisconnectStop()
+    paused = false
     stopStream()
+    sendDisconnectNotice()
     closeClient()
     syncPowerAndServiceState()
     if (listening.get()) {
       emitStatus(currentState(), null)
+    }
+  }
+
+  private fun cancelDisconnectStop() {
+    disconnectStopGeneration.incrementAndGet()
+  }
+
+  private fun scheduleDisconnectStop() {
+    val gen = disconnectStopGeneration.incrementAndGet()
+    Thread({
+      try {
+        Thread.sleep(2_500)
+      } catch (_: InterruptedException) {
+        return@Thread
+      }
+      if (disconnectStopGeneration.get() != gen) return@Thread
+      synchronized(this@CoherenceStreamer) {
+        if (disconnectStopGeneration.get() == gen && clientSocket == null) {
+          if (streaming.get()) {
+            stopStream()
+          } else {
+            syncPowerAndServiceState()
+            emitStatus(currentState(), null)
+          }
+        }
+      }
+    }, "CoherenceDisconnectGrace").apply {
+      isDaemon = true
+      start()
     }
   }
 
@@ -306,9 +343,12 @@ internal class CoherenceStreamer(
     streamFps = fps
     streamBitrate = bitrate
     activeFacing = facing
+    paused = false
     torchEnabled = false
     spsPpsConfig = null
     dropUntilIdr = false
+    lastAutoIdrMs = 0L
+    cancelDisconnectStop()
     sendQueue.removeIf { it.isVideo }
     streaming.set(true)
 
@@ -324,9 +364,11 @@ internal class CoherenceStreamer(
 
   @Synchronized
   fun stopStream() {
+    cancelDisconnectStop()
     if (!streaming.getAndSet(false)) {
       return
     }
+    paused = false
     torchEnabled = false
     closeCamera()
     stopMediaCodec()
@@ -361,6 +403,29 @@ internal class CoherenceStreamer(
     emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
   }
 
+  fun setPaused(enabled: Boolean) {
+    if (!streaming.get()) {
+      paused = false
+      return
+    }
+    if (paused == enabled) {
+      emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
+      return
+    }
+    paused = enabled
+    if (enabled) {
+      sendQueue.removeIf { it.isVideo }
+      dropUntilIdr = true
+    } else {
+      dropUntilIdr = true
+      requestIdr()
+    }
+    if (clientSocket != null) {
+      sendTelemetry()
+    }
+    emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
+  }
+
   fun setTorch(enabled: Boolean) {
     if (!streaming.get() || activeFacing == "front") return
     torchEnabled = enabled
@@ -376,6 +441,10 @@ internal class CoherenceStreamer(
         }
       } catch (_: Exception) {}
     }
+    if (clientSocket != null) {
+      sendTelemetry()
+    }
+    emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
   }
 
   fun setMirror(enabled: Boolean) {
@@ -689,31 +758,42 @@ internal class CoherenceStreamer(
   }
 
   fun setQuality(width: Int, height: Int, fps: Int, bitrateBps: Int) {
+    val cleanW = width.coerceIn(160, 3840)
+    val cleanH = height.coerceIn(120, 2160)
+    val cleanFps = fps.coerceIn(1, 60)
+    val cleanBitrate = bitrateBps.coerceIn(100_000, 30_000_000)
+
     if (!streaming.get()) {
-      streamWidth = width.coerceIn(160, 3840)
-      streamHeight = height.coerceIn(120, 2160)
-      streamFps = fps.coerceIn(1, 60)
-      streamBitrate = bitrateBps.coerceIn(100_000, 30_000_000)
+      streamWidth = cleanW
+      streamHeight = cleanH
+      streamFps = cleanFps
+      streamBitrate = cleanBitrate
+      if (clientSocket != null) {
+        sendTelemetry()
+      }
       emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
       return
     }
-    if (width == streamWidth && height == streamHeight && fps == streamFps) {
-      streamBitrate = bitrateBps
+    if (cleanW == streamWidth && cleanH == streamHeight && cleanFps == streamFps) {
+      streamBitrate = cleanBitrate
       try {
         val params = Bundle().apply {
-          putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitrateBps)
+          putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, cleanBitrate)
         }
         mediaCodec?.setParameters(params)
         requestIdr()
       } catch (_: Exception) {}
+      if (clientSocket != null) {
+        sendTelemetry()
+      }
       emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
       return
     }
 
-    streamWidth = width
-    streamHeight = height
-    streamFps = fps
-    streamBitrate = bitrateBps
+    streamWidth = cleanW
+    streamHeight = cleanH
+    streamFps = cleanFps
+    streamBitrate = cleanBitrate
     spsPpsConfig = null
     sendQueue.removeIf { it.isVideo }
 
@@ -723,6 +803,9 @@ internal class CoherenceStreamer(
       startMediaCodec()
       openCamera(activeFacing)
       sendVideoConfig()
+    }
+    if (clientSocket != null) {
+      sendTelemetry()
     }
     emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
   }
@@ -1001,6 +1084,10 @@ internal class CoherenceStreamer(
           if (isConfig) {
             spsPpsConfig = data
           } else if (clientOut != null) {
+            if (paused) {
+              dropUntilIdr = true
+              continue
+            }
             if (dropUntilIdr && !isKeyFrame) {
               continue
             }
@@ -1033,8 +1120,8 @@ internal class CoherenceStreamer(
 
   private fun enqueueVideoPacket(isKeyFrame: Boolean, bytes: ByteArray) {
     val pkt = OutboundPacket(isVideo = true, isKeyFrame = isKeyFrame, bytes = bytes)
-    // Bound outbound video queue tightly (~3 frames) so TCP/Wi-Fi spikes never accumulate stale lag.
-    if (sendQueue.size < 4 && sendQueue.offer(pkt)) {
+    // Bound outbound video queue (~6 frames) so brief Wi-Fi bursts pass cleanly without stale lag.
+    if (sendQueue.count { it.isVideo } < 6 && sendQueue.offer(pkt)) {
       return
     }
     if (isKeyFrame) {
@@ -1042,9 +1129,13 @@ internal class CoherenceStreamer(
       sendQueue.removeIf { it.isVideo }
       sendQueue.offer(pkt)
     } else {
-      // Drop non-IDR and skip subsequent P-frames until next IDR so decoder stays artifact-free.
+      // Drop delta P-frame and wait for a keyframe; cooldown IDR requests during congestion spikes.
       dropUntilIdr = true
-      requestIdr()
+      val now = SystemClock.elapsedRealtime()
+      if (now - lastAutoIdrMs >= 400L) {
+        lastAutoIdrMs = now
+        requestIdr()
+      }
     }
   }
 
@@ -1304,7 +1395,8 @@ internal class CoherenceStreamer(
       sock.tcpNoDelay = true
       sock.keepAlive = true
       sock.soTimeout = 5_000
-      sock.sendBufferSize = 65_536
+      sock.sendBufferSize = 524_288
+      sock.trafficClass = 0x10
       out = sock.getOutputStream()
       input = DataInputStream(BufferedInputStream(sock.getInputStream()))
     } catch (_: Exception) {
@@ -1399,6 +1491,7 @@ internal class CoherenceStreamer(
     }
 
     // 3. Only after auth succeeds, cleanly replace any previous authenticated client.
+    cancelDisconnectStop()
     val clientId: Long
     synchronized(clientSwapLock) {
       closeClient()
@@ -1462,7 +1555,9 @@ internal class CoherenceStreamer(
         closeClient()
         if (listening.get()) {
           if (streaming.get()) {
-            stopStream()
+            // Keep Camera2/MediaCodec warm briefly so a 150-500ms Wi-Fi reconnect
+            // resumes on the next IDR without tearing down capture.
+            scheduleDisconnectStop()
           } else {
             syncPowerAndServiceState()
             emitStatus(currentState(), null)
@@ -1725,6 +1820,18 @@ internal class CoherenceStreamer(
           startStream(width = w, height = h, fps = f, bitrate = br, facing = activeFacing)
         }
         "stop_stream" -> stopStream()
+        "set_paused" -> setPaused(obj.optBoolean("paused", false))
+        "disconnect" -> {
+          activeClientId.incrementAndGet()
+          cancelDisconnectStop()
+          paused = false
+          stopStream()
+          closeClient()
+          syncPowerAndServiceState()
+          if (listening.get()) {
+            emitStatus(currentState(), null)
+          }
+        }
         "request_idr" -> requestIdr()
         "switch_camera" -> switchCamera(if (obj.isNull("facing")) null else obj.optString("facing"))
         "set_torch" -> setTorch(obj.optBoolean("enabled", false))
@@ -1753,7 +1860,11 @@ internal class CoherenceStreamer(
     val bytes = Protocol.encodePacket(type, 0, tsUs, payload)
     val pkt = OutboundPacket(isVideo = false, isKeyFrame = false, bytes = bytes)
     if (!sendQueue.offer(pkt)) {
-      sendQueue.removeIf { it.isVideo }
+      if (sendQueue.removeIf { it.isVideo }) {
+        dropUntilIdr = true
+        lastAutoIdrMs = SystemClock.elapsedRealtime()
+        requestIdr()
+      }
       sendQueue.offer(pkt)
     }
   }
@@ -1818,6 +1929,23 @@ internal class CoherenceStreamer(
     }
   }
 
+  private fun sendDisconnectNotice() {
+    val out = clientOut ?: return
+    try {
+      val json = JSONObject().apply {
+        put("disconnected", true)
+        put("streaming", false)
+        put("paused", false)
+        put("thermal_warning", false)
+      }.toString().toByteArray(Charsets.UTF_8)
+      val pkt = Protocol.encodePacket(Protocol.MSG_TELEMETRY, 0, nowUs(), json)
+      synchronized(clientLock) {
+        out.write(pkt)
+        out.flush()
+      }
+    } catch (_: Exception) {}
+  }
+
   private fun sendTelemetry() {
     try {
       val (pct, charging) = readBatterySnapshot()
@@ -1828,8 +1956,14 @@ internal class CoherenceStreamer(
         put("charging", charging)
         put("thermal_warning", thermal)
         put("active_lens", activeFacing)
-        put("actual_fps", if (isStreaming) streamFps.toDouble() else 0.0)
+        put("actual_fps", if (isStreaming && !paused) streamFps.toDouble() else 0.0)
         put("streaming", isStreaming)
+        put("paused", paused)
+        put("torch_enabled", torchEnabled)
+        put("target_width", streamWidth)
+        put("target_height", streamHeight)
+        put("target_fps", streamFps)
+        put("target_bitrate_bps", streamBitrate)
         put("mirror", mirrorEnabled)
         put("rotation_offset", rotationOffset)
         put("zoom_ratio", zoomRatio.toDouble())
@@ -1865,6 +1999,8 @@ internal class CoherenceStreamer(
     return mapOf(
       "state" to state,
       "streaming" to streaming.get(),
+      "paused" to paused,
+      "torchEnabled" to torchEnabled,
       "clientIp" to clientIp,
       "localIp" to getLocalIpAddress(),
       "port" to streamPort,

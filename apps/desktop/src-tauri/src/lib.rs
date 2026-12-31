@@ -172,10 +172,13 @@ async fn stop_pairing_listener(state: &AppState) {
 async fn stop_active_session(state: &AppState) {
     let mut guard = state.session.lock().await;
     if let Some(active) = guard.take() {
-        active.handle.stop();
+        active.handle.stop_gracefully().await;
         if let Some(port) = active.usb_forward_port {
             remove_adb_forward(port).await;
         }
+    }
+    if let Ok(mut adj) = state.adjustments.write() {
+        adj.paused = false;
     }
     state.vcam_mirror.store(false, Ordering::Relaxed);
     state.vcam.on_disconnected();
@@ -370,6 +373,23 @@ async fn send_control(state: State<'_, AppState>, cmd: ControlCommand) -> Result
     match &cmd {
         ControlCommand::SetMirror { enabled } => {
             state.vcam_mirror.store(*enabled, Ordering::Relaxed);
+        }
+        ControlCommand::SetPaused { paused } => {
+            if let Ok(mut adj) = state.adjustments.write() {
+                adj.paused = *paused;
+            }
+            if *paused {
+                state.vcam.on_disconnected();
+                if let Ok(mut slot) = state.latest_frame.lock() {
+                    slot.seq = slot.seq.wrapping_add(1);
+                    slot.frame = None;
+                }
+            }
+        }
+        ControlCommand::StopStream => {
+            if let Ok(mut adj) = state.adjustments.write() {
+                adj.paused = false;
+            }
         }
         ControlCommand::StartStream {
             width,

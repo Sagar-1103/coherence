@@ -228,7 +228,12 @@ export default function App() {
   const [rotationOffset, setRotationOffset] = useState(
     () => CoherenceStream?.getStatus()?.rotationOffset ?? 0
   );
-  const [torchOn, setTorchOn] = useState(false);
+  const [torchOn, setTorchOn] = useState(
+    () => CoherenceStream?.getStatus()?.torchEnabled ?? false
+  );
+  const [paused, setPaused] = useState(
+    () => CoherenceStream?.getStatus()?.paused ?? false
+  );
   const [dimmed, setDimmed] = useState(false);
   const [appForeground, setAppForeground] = useState(AppState.currentState === "active");
   const [orientationLock, setOrientationLock] = useState<"auto" | "portrait" | "landscape">(
@@ -374,8 +379,15 @@ export default function App() {
         bitrate: next.bitrate ?? prev.bitrate,
       }));
     }
+    if (typeof next.paused === "boolean") {
+      setPaused(next.paused);
+    }
+    if (typeof next.torchEnabled === "boolean") {
+      setTorchOn(next.torchEnabled);
+    }
     if (next.state !== "streaming") {
       setTorchOn(false);
+      setPaused(false);
       setDimmed(false);
     }
     if (next.state === "connected" || next.state === "streaming") {
@@ -683,6 +695,13 @@ export default function App() {
     const next = force ?? !torchOn;
     setTorchOn(next);
     await CoherenceStream.setTorch(next);
+  }
+
+  async function handleTogglePaused(force?: boolean) {
+    if (!CoherenceStream || !isStreaming) return;
+    const next = force ?? !paused;
+    setPaused(next);
+    await CoherenceStream.setPaused(next);
   }
 
   async function handleOrientationLockChange(mode: "auto" | "portrait" | "landscape") {
@@ -1002,18 +1021,45 @@ export default function App() {
               {isStreaming && (
                 <>
                   <View style={styles.monitorOsd}>
-                    <View style={[styles.statusDot, styles.dotConnected]} />
+                    <View
+                      style={[
+                        styles.statusDot,
+                        paused ? styles.dotListening : styles.dotConnected,
+                      ]}
+                    />
                     <Text style={styles.monitorOsdText}>
-                      {videoConfig.width}×{videoConfig.height} · {videoConfig.fps} fps
-                      {zoomRatio > 1.05 ? ` · ${zoomRatio.toFixed(1)}×` : ""}
-                      {rotationOffset > 0 ? ` · ${rotationOffset}°` : ""}
-                      {mirror ? " · Mirror" : ""}
-                      {audioEnabled ? " · Mic" : ""}
-                      {status.thermalWarning ? " · Warm" : ""}
+                      {paused
+                        ? `Paused${audioEnabled ? " · Mic live" : ""}`
+                        : `${videoConfig.width}×${videoConfig.height} · ${videoConfig.fps} fps${
+                            zoomRatio > 1.05 ? ` · ${zoomRatio.toFixed(1)}×` : ""
+                          }${rotationOffset > 0 ? ` · ${rotationOffset}°` : ""}${
+                            mirror ? " · Mirror" : ""
+                          }${audioEnabled ? " · Mic" : ""}${
+                            status.thermalWarning ? " · Warm" : ""
+                          }`}
                     </Text>
                   </View>
 
                   <View style={styles.stageTopActions}>
+                    <Pressable
+                      onPress={() => void handleTogglePaused()}
+                      accessibilityRole="button"
+                      accessibilityLabel={paused ? "Resume video stream" : "Pause video stream"}
+                      style={({ pressed }) => [
+                        styles.stageTopBtn,
+                        paused && styles.stageTopBtnActive,
+                        pressed && styles.btnPressedSoft,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.stageTopBtnText,
+                          paused && styles.stageTopBtnActiveText,
+                        ]}
+                      >
+                        {paused ? "Resume" : "Pause"}
+                      </Text>
+                    </Pressable>
                     <Pressable
                       onPress={() => setDimmed(true)}
                       accessibilityRole="button"
@@ -2425,10 +2471,17 @@ const styles = StyleSheet.create({
     paddingHorizontal: 11,
     paddingVertical: 5,
   },
+  stageTopBtnActive: {
+    backgroundColor: colors.bg.canvas,
+  },
   stageTopBtnText: {
     fontSize: 11.5,
     fontWeight: "500",
     color: colors.ink.onSolid,
+  },
+  stageTopBtnActiveText: {
+    color: colors.ink.primary,
+    fontWeight: "600",
   },
   thumbDock: {
     flexDirection: "row",

@@ -40,6 +40,17 @@ impl SessionHandle {
     pub fn stop(&self) {
         let _ = self.stop_tx.send(true);
     }
+
+    /// Politely asks the remote peer to tear down its active client state before closing.
+    pub async fn stop_gracefully(&self) {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(200),
+            self.cmd_tx.send(ControlCommand::Disconnect),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        self.stop();
+    }
 }
 
 fn now_us() -> u64 {
@@ -60,11 +71,11 @@ async fn open_configured_tcp(addr: &str) -> Result<TcpStream, CoreError> {
         })??;
     stream.set_nodelay(true)?;
     let keepalive = TcpKeepalive::new()
-        .with_time(Duration::from_secs(5))
-        .with_interval(Duration::from_secs(2));
+        .with_time(Duration::from_secs(10))
+        .with_interval(Duration::from_secs(3));
     let sock_ref = SockRef::from(&stream);
     let _ = sock_ref.set_tcp_keepalive(&keepalive);
-    let _ = sock_ref.set_recv_buffer_size(65_536);
+    let _ = sock_ref.set_recv_buffer_size(524_288);
     Ok(stream)
 }
 
@@ -101,6 +112,7 @@ async fn run_tcp_connection(
     sinks: &[Arc<dyn VideoSink>],
     audio_sink: Option<&Arc<dyn AudioSink>>,
     quality_policy: Option<&Arc<RwLock<QualityPolicy>>>,
+    adjustments: Option<&Arc<RwLock<VideoAdjustments>>>,
     vcam_sink: Option<&Arc<VcamSink>>,
     resume_stream: Option<ActiveStreamCfg>,
 ) -> (SessionOutcome, Option<ActiveStreamCfg>) {
@@ -275,6 +287,12 @@ async fn run_tcp_connection(
                         desired_stream = None;
                         quality_ctrl.reset_applied(None);
                     }
+                    ControlCommand::Disconnect => {
+                        if let Ok(pkt) = Packet::json(MessageType::ControlCmd, now_us(), &cmd) {
+                            let _ = write_packet(&mut writer, &pkt).await;
+                        }
+                        return (SessionOutcome::Stopped, None);
+                    }
                     _ => {}
                 }
                 if let Ok(pkt) = Packet::json(MessageType::ControlCmd, now_us(), &cmd) {
@@ -422,7 +440,24 @@ async fn run_tcp_connection(
                             }
                             MessageType::Telemetry => {
                                 if let Ok(tel) = pkt.parse_json::<TelemetryMessage>() {
+                                    if tel.disconnected {
+                                        for sink in sinks {
+                                            sink.on_disconnected();
+                                        }
+                                        if let Some(sink) = audio_sink {
+                                            sink.on_disconnected();
+                                        }
+                                        return (SessionOutcome::Stopped, None);
+                                    }
                                     let stopped = tel.streaming == Some(false) && stats_tx.borrow().streaming;
+                                    let audio_disabled = tel.audio_enabled == Some(false) && stats_tx.borrow().audio_enabled;
+                                    let paused_changed = tel.paused.and_then(|p| {
+                                        if stats_tx.borrow().paused != p {
+                                            Some(p)
+                                        } else {
+                                            None
+                                        }
+                                    });
                                     stats_tx.send_modify(|s| {
                                         s.battery_percent = tel.battery_percent;
                                         s.charging = tel.charging;
@@ -430,6 +465,9 @@ async fn run_tcp_connection(
                                         s.active_lens = tel.active_lens;
                                         if let Some(mirrored) = tel.mirror {
                                             s.mirror = mirrored;
+                                        }
+                                        if let Some(torch) = tel.torch_enabled {
+                                            s.torch_enabled = torch;
                                         }
                                         if let Some(deg) = tel.rotation_offset {
                                             s.rotation_offset = deg % 360;
@@ -457,7 +495,27 @@ async fn run_tcp_connection(
                                             if !is_streaming {
                                                 s.fps = 0.0;
                                                 s.bitrate_kbps = 0;
+                                                s.paused = false;
+                                                s.torch_enabled = false;
                                             }
+                                        }
+                                        if let Some(p) = tel.paused {
+                                            s.paused = p;
+                                            if p {
+                                                s.fps = 0.0;
+                                            }
+                                        }
+                                        if let Some(tw) = tel.target_width {
+                                            s.target_width = Some(tw);
+                                        }
+                                        if let Some(th) = tel.target_height {
+                                            s.target_height = Some(th);
+                                        }
+                                        if let Some(tf) = tel.target_fps {
+                                            s.target_fps = Some(tf);
+                                        }
+                                        if let Some(tb) = tel.target_bitrate_bps {
+                                            s.target_bitrate_bps = Some(tb);
                                         }
                                         if let Some(audio_on) = tel.audio_enabled {
                                             s.audio_enabled = audio_on;
@@ -478,9 +536,46 @@ async fn run_tcp_connection(
                                             s.wifi_port = tel.wifi_port;
                                         }
                                     });
+                                    if let (Some(tw), Some(th), Some(tf), Some(tb)) = (
+                                        tel.target_width,
+                                        tel.target_height,
+                                        tel.target_fps,
+                                        tel.target_bitrate_bps,
+                                    ) {
+                                        if desired_stream.is_some() {
+                                            desired_stream = Some(ActiveStreamCfg {
+                                                width: tw,
+                                                height: th,
+                                                fps: tf,
+                                                bitrate_bps: tb,
+                                            });
+                                        }
+                                    }
+                                    if let Some(paused_now) = paused_changed {
+                                        if let Some(adj_lock) = adjustments {
+                                            if let Ok(mut guard) = adj_lock.write() {
+                                                guard.paused = paused_now;
+                                            }
+                                        }
+                                        if paused_now {
+                                            for sink in sinks {
+                                                sink.on_disconnected();
+                                            }
+                                        }
+                                    }
                                     if stopped {
                                         desired_stream = None;
+                                        if let Some(adj_lock) = adjustments {
+                                            if let Ok(mut guard) = adj_lock.write() {
+                                                guard.paused = false;
+                                            }
+                                        }
                                         for sink in sinks {
+                                            sink.on_disconnected();
+                                        }
+                                    }
+                                    if audio_disabled {
+                                        if let Some(sink) = audio_sink {
                                             sink.on_disconnected();
                                         }
                                     }
@@ -576,6 +671,7 @@ pub async fn connect_stream_with_options(
     let adjustments_lock = options
         .adjustments
         .unwrap_or_else(|| Arc::new(RwLock::new(VideoAdjustments::default())));
+    let decode_adjustments = Arc::clone(&adjustments_lock);
     tokio::task::spawn_blocking(move || {
         let mut decoder = match H264Decoder::with_preference(decoder_pref) {
             Ok(d) => d,
@@ -594,7 +690,7 @@ pub async fn connect_stream_with_options(
         let mut pause_cleared = false;
 
         while let Some(job) = decode_rx.blocking_recv() {
-            let adj = adjustments_lock
+            let adj = decode_adjustments
                 .read()
                 .map(|g| *g)
                 .unwrap_or_default();
@@ -672,27 +768,45 @@ pub async fn connect_stream_with_options(
 
     let audio_sink = options.audio_sink;
     let quality_policy = options.quality_policy;
+    let adjustments = Some(adjustments_lock);
     let vcam_sink = options.vcam_sink;
     tokio::spawn(async move {
         let mut current_stream = Some(initial_stream);
         let mut resume_stream: Option<ActiveStreamCfg> = None;
+        let mut reconnect_started: Option<Instant> = None;
+        let mut video_cleared_for_reconnect = false;
+        const RECONNECT_HOLD_GRACE: Duration = Duration::from_millis(2_500);
 
         loop {
             let stream = match current_stream.take() {
                 Some(s) => s,
                 None => {
                     let backoffs = [
-                        Duration::from_millis(800),
-                        Duration::from_millis(1500),
+                        Duration::from_millis(150),
+                        Duration::from_millis(350),
+                        Duration::from_millis(700),
+                        Duration::from_millis(1400),
                         Duration::from_millis(2500),
-                        Duration::from_millis(4000),
                     ];
                     let mut reconnected = None;
                     let mut last_err = "Connection lost".to_string();
                     for delay in backoffs {
+                        if !video_cleared_for_reconnect
+                            && reconnect_started
+                                .map(|t| t.elapsed() >= RECONNECT_HOLD_GRACE)
+                                .unwrap_or(false)
+                        {
+                            video_cleared_for_reconnect = true;
+                            for sink in &sinks {
+                                sink.on_disconnected();
+                            }
+                        }
                         tokio::select! {
                             _ = stop_rx.changed() => {
                                 if *stop_rx.borrow() {
+                                    for sink in &sinks {
+                                        sink.on_disconnected();
+                                    }
                                     let _ = status_tx.send(ConnectionStatus::Idle);
                                     return;
                                 }
@@ -700,6 +814,9 @@ pub async fn connect_stream_with_options(
                             _ = tokio::time::sleep(delay) => {}
                         }
                         if *stop_rx.borrow() {
+                            for sink in &sinks {
+                                sink.on_disconnected();
+                            }
                             let _ = status_tx.send(ConnectionStatus::Idle);
                             return;
                         }
@@ -714,8 +831,15 @@ pub async fn connect_stream_with_options(
                         }
                     }
                     match reconnected {
-                        Some(s) => s,
+                        Some(s) => {
+                            reconnect_started = None;
+                            video_cleared_for_reconnect = false;
+                            s
+                        }
                         None => {
+                            for sink in &sinks {
+                                sink.on_disconnected();
+                            }
                             let _ = status_tx.send(ConnectionStatus::Error(last_err));
                             return;
                         }
@@ -734,6 +858,7 @@ pub async fn connect_stream_with_options(
                 &sinks,
                 audio_sink.as_ref(),
                 quality_policy.as_ref(),
+                adjustments.as_ref(),
                 vcam_sink.as_ref(),
                 resume_stream,
             )
@@ -759,6 +884,9 @@ pub async fn connect_stream_with_options(
                 }
                 SessionOutcome::Lost(err) => {
                     if *stop_rx.borrow() {
+                        for sink in &sinks {
+                            sink.on_disconnected();
+                        }
                         if let Some(sink) = audio_sink.as_ref() {
                             sink.on_disconnected();
                         }
@@ -767,15 +895,18 @@ pub async fn connect_stream_with_options(
                     }
                     let _ = &err;
                     resume_stream = desired;
+                    // Hold the last decoded video frame cleanly during brief Wi-Fi drops
+                    // instead of flashing the standby placeholder immediately.
+                    if reconnect_started.is_none() {
+                        reconnect_started = Some(Instant::now());
+                        video_cleared_for_reconnect = false;
+                    }
                     stats_tx.send_modify(|s| {
                         s.streaming = false;
                         s.fps = 0.0;
                         s.bitrate_kbps = 0;
                         s.audio_level = 0.0;
                     });
-                    for sink in &sinks {
-                        sink.on_disconnected();
-                    }
                     if let Some(sink) = audio_sink.as_ref() {
                         sink.on_disconnected();
                     }
@@ -948,5 +1079,70 @@ mod tests {
         .unwrap()
         .clone();
         assert!(matches!(status, ConnectionStatus::Error(ref msg) if msg.contains("PIN")));
+    }
+
+    #[tokio::test]
+    async fn session_stops_cleanly_on_remote_disconnect_without_reconnecting() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let accept_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let accept_counter = Arc::clone(&accept_count);
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                accept_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let challenge = HelloMessage {
+                    version: PROTOCOL_VERSION,
+                    device_name: "Pixel Bye".into(),
+                    token: None,
+                    nonce: Some("bye-nonce".into()),
+                    supported_resolutions: vec![],
+                };
+                write_packet(
+                    &mut socket,
+                    &Packet::json(MessageType::Hello, 1, &challenge).unwrap(),
+                )
+                .await
+                .unwrap();
+                let _hello = read_packet(&mut socket).await.unwrap();
+                let ack = HelloMessage {
+                    version: PROTOCOL_VERSION,
+                    device_name: "Pixel Bye".into(),
+                    token: Some("ACCEPTED".into()),
+                    nonce: None,
+                    supported_resolutions: vec![],
+                };
+                write_packet(&mut socket, &Packet::json(MessageType::Hello, 2, &ack).unwrap())
+                    .await
+                    .unwrap();
+
+                let bye_tel = TelemetryMessage {
+                    disconnected: true,
+                    ..Default::default()
+                };
+                write_packet(
+                    &mut socket,
+                    &Packet::json(MessageType::Telemetry, 3, &bye_tel).unwrap(),
+                )
+                .await
+                .unwrap();
+                break;
+            }
+        });
+
+        let handle = connect_stream(addr, TransportMode::Wifi, None, vec![Arc::new(DummySink)])
+            .await
+            .unwrap();
+        let mut status_rx = handle.status_rx.clone();
+        let status = tokio::time::timeout(
+            Duration::from_secs(2),
+            status_rx.wait_for(|s| matches!(s, ConnectionStatus::Idle)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .clone();
+        assert_eq!(status, ConnectionStatus::Idle);
+        assert_eq!(accept_count.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

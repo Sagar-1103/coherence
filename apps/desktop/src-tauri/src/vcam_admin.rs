@@ -65,6 +65,51 @@ mod platform {
         fn RegCloseKey(h_key: *mut c_void) -> i32;
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const INVALID_HANDLE_VALUE_USIZE: usize = usize::MAX;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+        fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        fn GetProcessTimes(
+            h_process: *mut c_void,
+            lp_creation_time: *mut FileTime,
+            lp_exit_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
@@ -275,17 +320,135 @@ mod platform {
             .map_err(|e| format!("{uac_err_prefix}: {e}"))
     }
 
-    fn is_browser_locked_old_dll() -> bool {
-        let program_data =
-            std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_string());
-        let dir = PathBuf::from(program_data).join("Coherence");
-        for name in ["coherence_vcam.dll.old", "coherence_vcam_mf.dll.old"] {
-            let old = dir.join(name);
-            if old.exists() && std::fs::remove_file(&old).is_err() {
-                return true;
+    fn restart_marker_path() -> PathBuf {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(program_data_coherence_dir);
+        base.join("Coherence").join("browser_restart_needed.txt")
+    }
+
+    fn current_unix_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    fn set_restart_marker(pending: bool) {
+        let path = restart_marker_path();
+        if pending {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
             }
+            let _ = std::fs::write(&path, current_unix_secs().to_string());
+        } else {
+            let _ = std::fs::remove_file(&path);
         }
-        false
+    }
+
+    fn filetime_to_unix_secs(ft: FileTime) -> Option<u64> {
+        let ticks = ((ft.dw_high_date_time as u64) << 32) | (ft.dw_low_date_time as u64);
+        const WINDOWS_TO_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+        ticks
+            .checked_sub(WINDOWS_TO_UNIX_EPOCH_TICKS)
+            .map(|t| t / 10_000_000)
+    }
+
+    fn has_pre_update_media_consumer(update_unix_secs: u64) -> bool {
+        const TARGET_EXES: &[&str] = &[
+            "chrome.exe",
+            "msedge.exe",
+            "brave.exe",
+            "firefox.exe",
+            "opera.exe",
+            "vivaldi.exe",
+            "obs64.exe",
+            "teams.exe",
+            "ms-teams.exe",
+            "zoom.exe",
+        ];
+
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap.is_null() || (snap as usize) == INVALID_HANDLE_VALUE_USIZE {
+            return false;
+        }
+
+        let mut entry = ProcessEntry32W {
+            dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0; 260],
+        };
+
+        let mut found = false;
+        let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
+        while ok != 0 {
+            let end = entry
+                .sz_exe_file
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.sz_exe_file.len());
+            let exe = String::from_utf16_lossy(&entry.sz_exe_file[..end]);
+            if TARGET_EXES.iter().any(|t| exe.eq_ignore_ascii_case(t)) {
+                let proc_h = unsafe {
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32_process_id)
+                };
+                if !proc_h.is_null() {
+                    let mut creation = FileTime {
+                        dw_low_date_time: 0,
+                        dw_high_date_time: 0,
+                    };
+                    let mut exit = creation;
+                    let mut kernel = creation;
+                    let mut user = creation;
+                    if unsafe {
+                        GetProcessTimes(proc_h, &mut creation, &mut exit, &mut kernel, &mut user)
+                    } != 0
+                    {
+                        if let Some(started) = filetime_to_unix_secs(creation) {
+                            if started <= update_unix_secs {
+                                found = true;
+                            }
+                        }
+                    }
+                    unsafe {
+                        CloseHandle(proc_h);
+                    }
+                    if found {
+                        break;
+                    }
+                }
+            }
+            ok = unsafe { Process32NextW(snap, &mut entry) };
+        }
+        unsafe {
+            CloseHandle(snap);
+        }
+        found
+    }
+
+    fn is_browser_locked_old_dll() -> bool {
+        let marker = restart_marker_path();
+        let Ok(raw) = std::fs::read_to_string(&marker) else {
+            return false;
+        };
+        let Ok(update_unix_secs) = raw.trim().parse::<u64>() else {
+            set_restart_marker(false);
+            return false;
+        };
+        if has_pre_update_media_consumer(update_unix_secs) {
+            true
+        } else {
+            // Pre-update browser/meet instances have closed or restarted; clear notice.
+            set_restart_marker(false);
+            false
+        }
     }
 
     pub fn query_status() -> VcamStatus {
@@ -600,10 +763,10 @@ mod platform {
                 "    $s = $item[0]; $d = $item[1]; $expectedHash = $item[2]\r\n",
                 "    $actual = (Get-FileHash -LiteralPath $s -Algorithm SHA256).Hash.ToLowerInvariant()\r\n",
                 "    if ($actual -ne $expectedHash) {{ throw \"Staged binary integrity check failed for $s\" }}\r\n",
+                "    $old = \"$d.old\"\r\n",
+                "    if (Test-Path -LiteralPath $old) {{ Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }}\r\n",
                 "    if (Test-Path -LiteralPath $d) {{\r\n",
                 "        try {{ Copy-Item -LiteralPath $s -Destination $d -Force }} catch {{\r\n",
-                "            $old = \"$d.old\"\r\n",
-                "            if (Test-Path -LiteralPath $old) {{ Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }}\r\n",
                 "            Move-Item -LiteralPath $d -Destination $old -Force\r\n",
                 "            Copy-Item -LiteralPath $s -Destination $d -Force\r\n",
                 "            $moved = $true\r\n",
@@ -643,6 +806,7 @@ mod platform {
             });
         }
         let was_locked = exit_code == Some(2);
+        set_restart_marker(was_locked);
 
         if target_mode == "mf" {
             ensure_mf_session_started();
@@ -687,6 +851,8 @@ mod platform {
                 "        Start-Process -FilePath \"$env:SystemRoot\\System32\\regsvr32.exe\" -ArgumentList @('/s', '/u', $f) -Wait -NoNewWindow | Out-Null\r\n",
                 "        Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue\r\n",
                 "    }}\r\n",
+                "    $old = \"$f.old\"\r\n",
+                "    if (Test-Path -LiteralPath $old) {{ Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }}\r\n",
                 "}}\r\n"
             ),
             ps_escape(&existing_path.to_string_lossy()),
@@ -697,6 +863,7 @@ mod platform {
         if !output.status.success() {
             return Err("Virtual camera removal was cancelled or failed.".to_string());
         }
+        set_restart_marker(false);
         Ok(query_status())
     }
 
@@ -778,17 +945,135 @@ mod platform {
     pub fn ensure_mf_session_started() {}
     pub fn stop_mf_session() {}
 
-    fn is_browser_locked_old_dll() -> bool {
-        let program_data =
-            std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_string());
-        let dir = PathBuf::from(program_data).join("Coherence");
-        for name in ["coherence_vcam.dll.old", "coherence_vcam_mf.dll.old"] {
-            let old = dir.join(name);
-            if old.exists() && std::fs::remove_file(&old).is_err() {
-                return true;
+    fn restart_marker_path() -> PathBuf {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(program_data_coherence_dir);
+        base.join("Coherence").join("browser_restart_needed.txt")
+    }
+
+    fn current_unix_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    fn set_restart_marker(pending: bool) {
+        let path = restart_marker_path();
+        if pending {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
             }
+            let _ = std::fs::write(&path, current_unix_secs().to_string());
+        } else {
+            let _ = std::fs::remove_file(&path);
         }
-        false
+    }
+
+    fn filetime_to_unix_secs(ft: FileTime) -> Option<u64> {
+        let ticks = ((ft.dw_high_date_time as u64) << 32) | (ft.dw_low_date_time as u64);
+        const WINDOWS_TO_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+        ticks
+            .checked_sub(WINDOWS_TO_UNIX_EPOCH_TICKS)
+            .map(|t| t / 10_000_000)
+    }
+
+    fn has_pre_update_media_consumer(update_unix_secs: u64) -> bool {
+        const TARGET_EXES: &[&str] = &[
+            "chrome.exe",
+            "msedge.exe",
+            "brave.exe",
+            "firefox.exe",
+            "opera.exe",
+            "vivaldi.exe",
+            "obs64.exe",
+            "teams.exe",
+            "ms-teams.exe",
+            "zoom.exe",
+        ];
+
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap.is_null() || (snap as usize) == INVALID_HANDLE_VALUE_USIZE {
+            return false;
+        }
+
+        let mut entry = ProcessEntry32W {
+            dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0; 260],
+        };
+
+        let mut found = false;
+        let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
+        while ok != 0 {
+            let end = entry
+                .sz_exe_file
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.sz_exe_file.len());
+            let exe = String::from_utf16_lossy(&entry.sz_exe_file[..end]);
+            if TARGET_EXES.iter().any(|t| exe.eq_ignore_ascii_case(t)) {
+                let proc_h = unsafe {
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32_process_id)
+                };
+                if !proc_h.is_null() {
+                    let mut creation = FileTime {
+                        dw_low_date_time: 0,
+                        dw_high_date_time: 0,
+                    };
+                    let mut exit = creation;
+                    let mut kernel = creation;
+                    let mut user = creation;
+                    if unsafe {
+                        GetProcessTimes(proc_h, &mut creation, &mut exit, &mut kernel, &mut user)
+                    } != 0
+                    {
+                        if let Some(started) = filetime_to_unix_secs(creation) {
+                            if started <= update_unix_secs {
+                                found = true;
+                            }
+                        }
+                    }
+                    unsafe {
+                        CloseHandle(proc_h);
+                    }
+                    if found {
+                        break;
+                    }
+                }
+            }
+            ok = unsafe { Process32NextW(snap, &mut entry) };
+        }
+        unsafe {
+            CloseHandle(snap);
+        }
+        found
+    }
+
+    fn is_browser_locked_old_dll() -> bool {
+        let marker = restart_marker_path();
+        let Ok(raw) = std::fs::read_to_string(&marker) else {
+            return false;
+        };
+        let Ok(update_unix_secs) = raw.trim().parse::<u64>() else {
+            set_restart_marker(false);
+            return false;
+        };
+        if has_pre_update_media_consumer(update_unix_secs) {
+            true
+        } else {
+            // Pre-update browser/meet instances have closed or restarted; clear notice.
+            set_restart_marker(false);
+            false
+        }
     }
 
     pub fn query_status() -> VcamStatus {

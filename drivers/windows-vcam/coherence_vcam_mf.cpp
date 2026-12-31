@@ -121,39 +121,75 @@ private:
     bool m_active = false;
 };
 
+enum class MfShmReadResult {
+    Inactive,
+    Unchanged,
+    Contended,
+    NewFrame,
+};
+
 class MfShmReader {
 public:
     ~MfShmReader() { Close(); }
 
-    bool ReadLatestI420(std::vector<uint8_t>& outI420, int& outW, int& outH, bool& outFill) {
-        if (!EnsureOpen()) return false;
-        if (m_shm->active == 0) return false;
+    MfShmReadResult ReadLatestI420(std::vector<uint8_t>& outI420, int& outW, int& outH, bool& outFill) {
+        if (!EnsureOpen()) return MfShmReadResult::Inactive;
         MemoryBarrier();
+        if (m_shm->active == 0) {
+            m_lastGlobalSeq = 0;
+            m_hasFrame = false;
+            return MfShmReadResult::Inactive;
+        }
 
-        uint32_t front = m_shm->front_idx;
-        if (front > 1) return false;
-        const CoherenceVcamSlot& slot = m_shm->slots[front];
-        uint64_t seq1 = slot.seq;
-        MemoryBarrier();
-        if (seq1 == 0 || (seq1 & 1ULL) != 0) return false;
+        const uint64_t gseq = m_shm->global_seq;
+        if (m_hasFrame && gseq != 0 && gseq == m_lastGlobalSeq) {
+            return MfShmReadResult::Unchanged;
+        }
 
-        uint32_t w = slot.width;
-        uint32_t h = slot.height;
-        if (w < 16 || h < 16 || w > 3840 || h > 3840 || (w & 1) != 0 || (h & 1) != 0) return false;
-        const size_t need = (static_cast<size_t>(w) * h * 3) / 2;
-        if (need > kMaxShmDataBytes) return false;
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            uint32_t front = m_shm->front_idx;
+            if (front > 1) {
+                std::this_thread::yield();
+                continue;
+            }
+            const CoherenceVcamSlot& slot = m_shm->slots[front];
+            uint64_t seq1 = slot.seq;
+            if (seq1 == 0 || (seq1 & 1ULL) != 0) {
+                std::this_thread::yield();
+                continue;
+            }
+            MemoryBarrier();
+            if (m_shm->active == 0) {
+                m_lastGlobalSeq = 0;
+                m_hasFrame = false;
+                return MfShmReadResult::Inactive;
+            }
 
-        const bool fill = (slot.flags & kShmFlagFill) != 0U;
-        outI420.resize(need);
-        std::memcpy(outI420.data(), slot.data, need);
-        MemoryBarrier();
-        uint64_t seq2 = slot.seq;
-        if (seq1 != seq2 || m_shm->active == 0) return false;
+            uint32_t w = slot.width;
+            uint32_t h = slot.height;
+            if (w < 16 || h < 16 || w > 3840 || h > 3840 || (w & 1) != 0 || (h & 1) != 0) {
+                return m_hasFrame ? MfShmReadResult::Contended : MfShmReadResult::Inactive;
+            }
+            const size_t need = (static_cast<size_t>(w) * h * 3) / 2;
+            if (need > kMaxShmDataBytes) return MfShmReadResult::Inactive;
 
-        outW = static_cast<int>(w);
-        outH = static_cast<int>(h);
-        outFill = fill;
-        return true;
+            const bool fill = (slot.flags & kShmFlagFill) != 0U;
+            outI420.resize(need);
+            std::memcpy(outI420.data(), slot.data, need);
+            MemoryBarrier();
+            uint64_t seq2 = slot.seq;
+            if (seq1 == seq2 && (seq2 & 1ULL) == 0) {
+                outW = static_cast<int>(w);
+                outH = static_cast<int>(h);
+                outFill = fill;
+                m_lastGlobalSeq = m_shm->global_seq;
+                m_hasFrame = true;
+                return MfShmReadResult::NewFrame;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(250));
+        }
+
+        return m_hasFrame ? MfShmReadResult::Contended : MfShmReadResult::Inactive;
     }
 
 private:
@@ -176,10 +212,14 @@ private:
     void Close() {
         if (m_shm) { UnmapViewOfFile(m_shm); m_shm = nullptr; }
         if (m_mapping) { CloseHandle(m_mapping); m_mapping = nullptr; }
+        m_lastGlobalSeq = 0;
+        m_hasFrame = false;
     }
 
     HANDLE m_mapping = nullptr;
     const CoherenceVcamShm* m_shm = nullptr;
+    uint64_t m_lastGlobalSeq = 0;
+    bool m_hasFrame = false;
 };
 
 void RenderLogoStandbyNv12(uint8_t* dst, int w, int h) {
@@ -411,9 +451,19 @@ public:
         if (SUCCEEDED(buf->Lock(&ptr, nullptr, nullptr)) && ptr) {
             int sw = 0, sh = 0;
             bool fillFraming = false;
-            if (m_reader.ReadLatestI420(m_rawI420, sw, sh, fillFraming)) {
-                AspectFitI420ToNv12(m_rawI420.data(), sw, sh, ptr, static_cast<int>(w), static_cast<int>(h), fillFraming);
+            const MfShmReadResult res = m_reader.ReadLatestI420(m_rawI420, sw, sh, fillFraming);
+            if (res == MfShmReadResult::NewFrame) {
+                m_liveNv12.resize(bufSize);
+                AspectFitI420ToNv12(m_rawI420.data(), sw, sh, m_liveNv12.data(), static_cast<int>(w), static_cast<int>(h), fillFraming);
+                m_liveW = w;
+                m_liveH = h;
+                m_hasLiveNv12 = true;
+                std::memcpy(ptr, m_liveNv12.data(), bufSize);
+            } else if ((res == MfShmReadResult::Unchanged || res == MfShmReadResult::Contended)
+                       && m_hasLiveNv12 && m_liveW == w && m_liveH == h && m_liveNv12.size() == bufSize) {
+                std::memcpy(ptr, m_liveNv12.data(), bufSize);
             } else {
+                m_hasLiveNv12 = false;
                 RenderLogoStandbyNv12(ptr, static_cast<int>(w), static_cast<int>(h));
             }
             buf->Unlock();
@@ -486,6 +536,10 @@ private:
     MfShmReader m_reader;
     MfDemandGuard m_demand;
     std::vector<uint8_t> m_rawI420;
+    std::vector<uint8_t> m_liveNv12;
+    UINT32 m_liveW = 0;
+    UINT32 m_liveH = 0;
+    bool m_hasLiveNv12 = false;
     std::chrono::steady_clock::time_point m_nextTick{};
     bool m_hasTick = false;
     bool m_started = false;

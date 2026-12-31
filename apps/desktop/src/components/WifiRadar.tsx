@@ -1,5 +1,5 @@
 import { CoherenceLogo } from "./CoherenceLogo";
-import { BoltIcon, PhoneIcon } from "./Icons";
+import { BoltIcon, LockIcon, PhoneIcon } from "./Icons";
 
 export interface DiscoveredDevice {
   id: string;
@@ -91,7 +91,9 @@ export function WifiRadar({
               style={{ left: `${x}%`, top: `${y}%` }}
               disabled={isAnyConnecting}
               onClick={() => onSelectDevice(device)}
-              aria-label={`Connect to ${device.device_name} at ${address}`}
+              aria-label={`Connect to ${device.device_name} at ${address}${
+                device.auth_required ? " (PIN required)" : ""
+              }`}
             >
               <span className="radar-node-avatar">
                 <PhoneIcon size={18} />
@@ -106,7 +108,12 @@ export function WifiRadar({
                 />
               </span>
               <span className="radar-node-meta">
-                <span className="radar-node-name">{device.device_name}</span>
+                <span className="radar-node-name-row">
+                  <span className="radar-node-name">{device.device_name}</span>
+                  {device.auth_required && (
+                    <LockIcon size={11} className="radar-node-lock" />
+                  )}
+                </span>
                 <span className="radar-node-sub">
                   {isThisConnecting ? (
                     "Connecting…"

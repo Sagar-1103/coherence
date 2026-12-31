@@ -13,6 +13,8 @@ export interface StreamOptions {
 export interface StreamStatus {
   state: "idle" | "listening" | "connected" | "streaming" | "error";
   streaming?: boolean;
+  paused?: boolean;
+  torchEnabled?: boolean;
   clientIp?: string | null;
   localIp?: string | null;
   port: number;
@@ -57,6 +59,7 @@ interface CoherenceStreamNativeModule {
   stopStream(): Promise<void>;
   switchCamera(facing?: string): Promise<void>;
   setTorch(enabled: boolean): Promise<void>;
+  setPaused(paused: boolean): Promise<void>;
   setMirror(enabled: boolean): Promise<void>;
   setAudioEnabled(enabled: boolean): Promise<void>;
   setAudioSource(source: "camcorder" | "mic" | "voice_communication"): Promise<void>;

@@ -243,6 +243,10 @@ pub enum ControlCommand {
         bitrate_bps: u32,
     },
     StopStream,
+    SetPaused {
+        paused: bool,
+    },
+    Disconnect,
     RequestIdr,
 }
 
@@ -256,6 +260,20 @@ pub struct TelemetryMessage {
     pub actual_fps: Option<f32>,
     #[serde(default)]
     pub streaming: Option<bool>,
+    #[serde(default)]
+    pub paused: Option<bool>,
+    #[serde(default)]
+    pub torch_enabled: Option<bool>,
+    #[serde(default)]
+    pub disconnected: bool,
+    #[serde(default)]
+    pub target_width: Option<u32>,
+    #[serde(default)]
+    pub target_height: Option<u32>,
+    #[serde(default)]
+    pub target_fps: Option<u32>,
+    #[serde(default)]
+    pub target_bitrate_bps: Option<u32>,
     #[serde(default)]
     pub mirror: Option<bool>,
     #[serde(default)]
