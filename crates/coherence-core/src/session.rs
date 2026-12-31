@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use coherence_protocol::{
@@ -9,8 +9,21 @@ use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
-use crate::decoder::H264Decoder;
+use crate::audio::AudioSink;
+use crate::decoder::{DecoderPreference, H264Decoder, VideoCodec};
+use crate::frame_fx::{FrameFxCache, VideoAdjustments};
+use crate::quality::{QualityController, QualityEvalInput, QualityPolicy, QualityTarget};
+use crate::vcam::VcamSink;
 use crate::{ConnectionStatus, CoreError, StreamStats, TransportMode, VideoSink};
+
+#[derive(Clone, Default)]
+pub struct SessionOptions {
+    pub decoder_pref: DecoderPreference,
+    pub audio_sink: Option<Arc<dyn AudioSink>>,
+    pub adjustments: Option<Arc<RwLock<VideoAdjustments>>>,
+    pub quality_policy: Option<Arc<RwLock<QualityPolicy>>>,
+    pub vcam_sink: Option<Arc<VcamSink>>,
+}
 
 pub struct SessionHandle {
     cmd_tx: mpsc::Sender<ControlCommand>,
@@ -73,6 +86,7 @@ struct RawVideoJob {
     payload: Vec<u8>,
     timestamp_us: u64,
     rotation: u16,
+    codec: VideoCodec,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -85,10 +99,22 @@ async fn run_tcp_connection(
     status_tx: &watch::Sender<ConnectionStatus>,
     decode_tx: &mpsc::Sender<RawVideoJob>,
     sinks: &[Arc<dyn VideoSink>],
+    audio_sink: Option<&Arc<dyn AudioSink>>,
+    quality_policy: Option<&Arc<RwLock<QualityPolicy>>>,
+    vcam_sink: Option<&Arc<VcamSink>>,
     resume_stream: Option<ActiveStreamCfg>,
 ) -> (SessionOutcome, Option<ActiveStreamCfg>) {
     let (mut reader, mut writer) = stream.into_split();
     let mut desired_stream = resume_stream;
+    let mut pcm_scratch = Vec::<i16>::with_capacity(960);
+    let mut audio_pkt_count = 0u32;
+
+    let initial_policy = quality_policy
+        .and_then(|p| p.read().ok().map(|g| *g))
+        .unwrap_or_default();
+    let mut quality_ctrl = QualityController::new(initial_policy);
+    let mut supported_resolutions: Vec<coherence_protocol::ResolutionOption> = Vec::new();
+    let mut queue_drops_in_tick: u32 = 0;
 
     let hello = HelloMessage {
         version: PROTOCOL_VERSION,
@@ -105,6 +131,12 @@ async fn run_tcp_connection(
     let _ = status_tx.send(ConnectionStatus::Connected);
 
     if let Some(cfg) = resume_stream {
+        quality_ctrl.reset_applied(Some(QualityTarget {
+            width: cfg.width,
+            height: cfg.height,
+            fps: cfg.fps,
+            bitrate_bps: cfg.bitrate_bps,
+        }));
         let cmd = ControlCommand::StartStream {
             width: cfg.width,
             height: cfg.height,
@@ -118,8 +150,11 @@ async fn run_tcp_connection(
 
     let mut ping_interval = tokio::time::interval(Duration::from_secs(2));
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut eval_interval = tokio::time::interval(Duration::from_secs(1));
+    eval_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let mut rotation: u16 = 0;
+    let mut current_codec = VideoCodec::H264;
     let mut bytes_in_window: u64 = 0;
     let mut bitrate_window_start = Instant::now();
     let mut last_ping_sent: Option<Instant> = None;
@@ -140,15 +175,23 @@ async fn run_tcp_connection(
                 match &cmd {
                     ControlCommand::StartStream { width, height, fps, bitrate_bps }
                     | ControlCommand::SetQuality { width, height, fps, bitrate_bps } => {
+                        let target = QualityTarget {
+                            width: *width,
+                            height: *height,
+                            fps: *fps,
+                            bitrate_bps: *bitrate_bps,
+                        };
                         desired_stream = Some(ActiveStreamCfg {
                             width: *width,
                             height: *height,
                             fps: *fps,
                             bitrate_bps: *bitrate_bps,
                         });
+                        quality_ctrl.reset_applied(Some(target));
                     }
                     ControlCommand::StopStream => {
                         desired_stream = None;
+                        quality_ctrl.reset_applied(None);
                     }
                     _ => {}
                 }
@@ -169,6 +212,57 @@ async fn run_tcp_connection(
                     }
                 }
             }
+            _ = eval_interval.tick() => {
+                if let Some(p_lock) = quality_policy {
+                    if let Ok(guard) = p_lock.read() {
+                        quality_ctrl.update_policy(*guard);
+                    }
+                }
+                let vcam_req = vcam_sink.and_then(|v| v.demand_info().1);
+                let cur_stats = stats_tx.borrow().clone();
+                let drops = std::mem::take(&mut queue_drops_in_tick);
+                let decision = quality_ctrl.evaluate(QualityEvalInput {
+                    now: Instant::now(),
+                    streaming: cur_stats.streaming,
+                    rtt_ms: cur_stats.rtt_ms,
+                    queue_drops: drops,
+                    actual_fps: cur_stats.fps,
+                    thermal_warning: cur_stats.thermal_warning,
+                    vcam_requested: vcam_req,
+                    supported_resolutions: &supported_resolutions,
+                });
+                let (req_w, req_h, req_fps) = match vcam_req {
+                    Some((w, h, fps)) => (Some(w), Some(h), Some(fps)),
+                    None => (None, None, None),
+                };
+                stats_tx.send_modify(|s| {
+                    s.auto_quality_active = decision.abr_active;
+                    s.thermal_throttled = decision.thermal_throttled;
+                    s.vcam_requested_width = req_w;
+                    s.vcam_requested_height = req_h;
+                    s.vcam_requested_fps = req_fps;
+                });
+                if decision.changed && cur_stats.streaming {
+                    let eff = decision.effective;
+                    desired_stream = Some(ActiveStreamCfg {
+                        width: eff.width,
+                        height: eff.height,
+                        fps: eff.fps,
+                        bitrate_bps: eff.bitrate_bps,
+                    });
+                    let cmd = ControlCommand::SetQuality {
+                        width: eff.width,
+                        height: eff.height,
+                        fps: eff.fps,
+                        bitrate_bps: eff.bitrate_bps,
+                    };
+                    if let Ok(pkt) = Packet::json(MessageType::ControlCmd, now_us(), &cmd) {
+                        if let Err(e) = write_packet(&mut writer, &pkt).await {
+                            return (SessionOutcome::Lost(e.to_string()), desired_stream);
+                        }
+                    }
+                }
+            }
             res = read_packet(&mut reader) => {
                 match res {
                     Ok(pkt) => {
@@ -182,19 +276,25 @@ async fn run_tcp_connection(
                                             None,
                                         );
                                     }
+                                    supported_resolutions = remote_hello.supported_resolutions.clone();
+                                    let res_list = remote_hello.supported_resolutions;
                                     stats_tx.send_modify(|s| {
                                         s.device_name = Some(remote_hello.device_name);
+                                        s.supported_resolutions = res_list;
                                     });
                                 }
                             }
                             MessageType::VideoConfig => {
                                 if let Ok(cfg) = pkt.parse_json::<VideoConfig>() {
                                     rotation = cfg.rotation;
+                                    current_codec = VideoCodec::from_wire(&cfg.codec);
                                     let cs = cfg.color_space;
+                                    let codec_str = current_codec.as_str().to_string();
                                     stats_tx.send_modify(|s| {
                                         s.width = cfg.width;
                                         s.height = cfg.height;
                                         s.color_space = cs;
+                                        s.codec = codec_str;
                                     });
                                 }
                             }
@@ -220,8 +320,10 @@ async fn run_tcp_connection(
                                     payload: pkt.payload,
                                     timestamp_us: pkt.header.timestamp_us,
                                     rotation,
+                                    codec: current_codec,
                                 };
                                 if let Err(mpsc::error::TrySendError::Full(dropped)) = decode_tx.try_send(job) {
+                                    queue_drops_in_tick = queue_drops_in_tick.saturating_add(1);
                                     if is_idr {
                                         let _ = decode_tx.send(dropped).await;
                                     } else if !awaiting_idr {
@@ -275,11 +377,60 @@ async fn run_tcp_connection(
                                                 s.bitrate_kbps = 0;
                                             }
                                         }
+                                        if let Some(audio_on) = tel.audio_enabled {
+                                            s.audio_enabled = audio_on;
+                                            if !audio_on {
+                                                s.audio_level = 0.0;
+                                            }
+                                        }
+                                        if let Some(src) = tel.audio_source {
+                                            s.audio_source = src;
+                                        }
+                                        if let Some(codec) = tel.codec {
+                                            s.codec = codec;
+                                        }
+                                        if tel.wifi_ip.is_some() {
+                                            s.wifi_ip = tel.wifi_ip;
+                                        }
+                                        if tel.wifi_port.is_some() {
+                                            s.wifi_port = tel.wifi_port;
+                                        }
                                     });
                                     if stopped {
                                         desired_stream = None;
                                         for sink in sinks {
                                             sink.on_disconnected();
+                                        }
+                                    }
+                                }
+                            }
+                            MessageType::AudioConfig => {
+                                if let Ok(cfg) = pkt.parse_json::<coherence_protocol::AudioConfig>() {
+                                    if let Some(sink) = audio_sink {
+                                        sink.on_config(&cfg);
+                                    }
+                                    stats_tx.send_modify(|s| {
+                                        s.audio_enabled = true;
+                                    });
+                                }
+                            }
+                            MessageType::AudioFrame => {
+                                if pkt.payload.len() >= 2 && (pkt.payload.len() & 1) == 0 {
+                                    pcm_scratch.clear();
+                                    pcm_scratch.extend(
+                                        pkt.payload
+                                            .chunks_exact(2)
+                                            .map(|c| i16::from_le_bytes([c[0], c[1]])),
+                                    );
+                                    if let Some(sink) = audio_sink {
+                                        sink.on_pcm16(pkt.header.timestamp_us, &pcm_scratch);
+                                        audio_pkt_count = audio_pkt_count.wrapping_add(1);
+                                        if audio_pkt_count.is_multiple_of(5) {
+                                            let lvl = sink.current_level();
+                                            stats_tx.send_modify(|s| {
+                                                s.audio_enabled = true;
+                                                s.audio_level = lvl;
+                                            });
                                         }
                                     }
                                 }
@@ -314,6 +465,16 @@ pub async fn connect_stream(
     token: Option<String>,
     sinks: Vec<Arc<dyn VideoSink>>,
 ) -> Result<SessionHandle, CoreError> {
+    connect_stream_with_options(addr, transport, token, sinks, SessionOptions::default()).await
+}
+
+pub async fn connect_stream_with_options(
+    addr: String,
+    transport: TransportMode,
+    token: Option<String>,
+    sinks: Vec<Arc<dyn VideoSink>>,
+    options: SessionOptions,
+) -> Result<SessionHandle, CoreError> {
     let initial_stream = open_configured_tcp(&addr).await?;
 
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<ControlCommand>(32);
@@ -329,20 +490,60 @@ pub async fn connect_stream(
 
     let decode_sinks = sinks.clone();
     let decode_stats_tx = stats_tx.clone();
+    let decoder_pref = options.decoder_pref;
+    let adjustments_lock = options
+        .adjustments
+        .unwrap_or_else(|| Arc::new(RwLock::new(VideoAdjustments::default())));
     tokio::task::spawn_blocking(move || {
-        let mut decoder = match H264Decoder::new() {
+        let mut decoder = match H264Decoder::with_preference(decoder_pref) {
             Ok(d) => d,
             Err(e) => {
                 log::error!("Failed to initialize H.264 decoder: {e}");
                 return;
             }
         };
+        let initial_backend = decoder.backend_label().to_string();
+        decode_stats_tx.send_modify(|s| {
+            s.active_decoder = Some(initial_backend);
+        });
         let mut fps_window_start = Instant::now();
         let mut fps_frames = 0u32;
+        let mut fx_cache = FrameFxCache::default();
+        let mut pause_cleared = false;
 
         while let Some(job) = decode_rx.blocking_recv() {
+            let adj = adjustments_lock
+                .read()
+                .map(|g| *g)
+                .unwrap_or_default();
+            if adj.paused {
+                if !pause_cleared {
+                    pause_cleared = true;
+                    decode_stats_tx.send_modify(|s| {
+                        s.paused = true;
+                        s.fps = 0.0;
+                    });
+                    for sink in &decode_sinks {
+                        sink.on_disconnected();
+                    }
+                }
+                continue;
+            }
+            if pause_cleared {
+                pause_cleared = false;
+                decode_stats_tx.send_modify(|s| {
+                    s.paused = false;
+                });
+            }
+
+            if let Err(e) = decoder.ensure_codec(job.codec) {
+                log::warn!("Failed to switch video decoder to {:?}: {e}", job.codec);
+                continue;
+            }
             match decoder.decode_annex_b(&job.payload, job.timestamp_us, job.rotation) {
-                Ok(Some(frame)) => {
+                Ok(Some(raw_frame)) => {
+                    let frame = fx_cache.apply(&raw_frame, &adj);
+                    let backend_now = decoder.backend_label();
                     fps_frames += 1;
                     let elapsed = fps_window_start.elapsed();
                     if elapsed >= Duration::from_secs(1) {
@@ -353,6 +554,9 @@ pub async fn connect_stream(
                             s.width = w;
                             s.height = h;
                             s.fps = (fps * 10.0).round() / 10.0;
+                            if s.active_decoder.as_deref() != Some(backend_now) {
+                                s.active_decoder = Some(backend_now.to_string());
+                            }
                         });
                         fps_frames = 0;
                         fps_window_start = Instant::now();
@@ -363,6 +567,9 @@ pub async fn connect_stream(
                             if s.width == 0 {
                                 s.width = w;
                                 s.height = h;
+                            }
+                            if s.active_decoder.as_deref() != Some(backend_now) {
+                                s.active_decoder = Some(backend_now.to_string());
                             }
                         });
                     }
@@ -381,6 +588,9 @@ pub async fn connect_stream(
         }
     });
 
+    let audio_sink = options.audio_sink;
+    let quality_policy = options.quality_policy;
+    let vcam_sink = options.vcam_sink;
     tokio::spawn(async move {
         let mut current_stream = Some(initial_stream);
         let mut resume_stream: Option<ActiveStreamCfg> = None;
@@ -440,12 +650,18 @@ pub async fn connect_stream(
                 &status_tx,
                 &decode_tx,
                 &sinks,
+                audio_sink.as_ref(),
+                quality_policy.as_ref(),
+                vcam_sink.as_ref(),
                 resume_stream,
             )
             .await;
 
             match outcome {
                 SessionOutcome::Stopped => {
+                    if let Some(sink) = audio_sink.as_ref() {
+                        sink.on_disconnected();
+                    }
                     let _ = status_tx.send(ConnectionStatus::Idle);
                     return;
                 }
@@ -453,11 +669,17 @@ pub async fn connect_stream(
                     for sink in &sinks {
                         sink.on_disconnected();
                     }
+                    if let Some(sink) = audio_sink.as_ref() {
+                        sink.on_disconnected();
+                    }
                     let _ = status_tx.send(ConnectionStatus::Error(msg));
                     return;
                 }
                 SessionOutcome::Lost(err) => {
                     if *stop_rx.borrow() {
+                        if let Some(sink) = audio_sink.as_ref() {
+                            sink.on_disconnected();
+                        }
                         let _ = status_tx.send(ConnectionStatus::Idle);
                         return;
                     }
@@ -467,8 +689,12 @@ pub async fn connect_stream(
                         s.streaming = false;
                         s.fps = 0.0;
                         s.bitrate_kbps = 0;
+                        s.audio_level = 0.0;
                     });
                     for sink in &sinks {
+                        sink.on_disconnected();
+                    }
+                    if let Some(sink) = audio_sink.as_ref() {
                         sink.on_disconnected();
                     }
                     let _ = status_tx.send(ConnectionStatus::Reconnecting);

@@ -23,6 +23,8 @@ internal object Protocol {
   const val MSG_TELEMETRY: Byte = 0x05
   const val MSG_PING: Byte = 0x06
   const val MSG_PONG: Byte = 0x07
+  const val MSG_AUDIO_CONFIG: Byte = 0x08
+  const val MSG_AUDIO_FRAME: Byte = 0x09
 
   const val FLAG_KEYFRAME: Byte = 0x01
 

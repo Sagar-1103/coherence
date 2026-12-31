@@ -53,6 +53,8 @@ pub enum MessageType {
     Telemetry = 0x05,
     Ping = 0x06,
     Pong = 0x07,
+    AudioConfig = 0x08,
+    AudioFrame = 0x09,
 }
 
 impl TryFrom<u8> for MessageType {
@@ -67,6 +69,8 @@ impl TryFrom<u8> for MessageType {
             0x05 => Ok(Self::Telemetry),
             0x06 => Ok(Self::Ping),
             0x07 => Ok(Self::Pong),
+            0x08 => Ok(Self::AudioConfig),
+            0x09 => Ok(Self::AudioFrame),
             other => Err(ProtocolError::UnknownMessageType(other)),
         }
     }
@@ -182,6 +186,14 @@ pub struct VideoConfig {
     pub color_space: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AudioConfig {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub codec: String,
+    pub frame_samples: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum ControlCommand {
@@ -212,6 +224,15 @@ pub enum ControlCommand {
         height: u32,
         fps: u32,
         bitrate_bps: u32,
+    },
+    SetAudio {
+        enabled: bool,
+    },
+    SetAudioSource {
+        source: String,
+    },
+    SetCodec {
+        codec: String,
     },
     StartStream {
         width: u32,
@@ -249,6 +270,16 @@ pub struct TelemetryMessage {
     pub exposure_max: Option<i32>,
     #[serde(default)]
     pub orientation_lock: Option<String>,
+    #[serde(default)]
+    pub audio_enabled: Option<bool>,
+    #[serde(default)]
+    pub audio_source: Option<String>,
+    #[serde(default)]
+    pub codec: Option<String>,
+    #[serde(default)]
+    pub wifi_ip: Option<String>,
+    #[serde(default)]
+    pub wifi_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -374,5 +405,70 @@ mod tests {
         let received = read_packet(&mut rx).await.unwrap();
         assert_eq!(received.header.msg_type, MessageType::Hello);
         assert_eq!(received.parse_json::<HelloMessage>().unwrap(), hello);
+    }
+
+    #[tokio::test]
+    async fn roundtrips_audio_config_and_set_audio() {
+        let cfg = AudioConfig {
+            sample_rate: 48_000,
+            channels: 1,
+            codec: "pcm_s16le".into(),
+            frame_samples: 960,
+        };
+        let cfg_pkt = Packet::json(MessageType::AudioConfig, 100, &cfg).unwrap();
+        let cmd_pkt = Packet::json(
+            MessageType::ControlCmd,
+            200,
+            &ControlCommand::SetAudio { enabled: true },
+        )
+        .unwrap();
+        let codec_pkt = Packet::json(
+            MessageType::ControlCmd,
+            250,
+            &ControlCommand::SetCodec {
+                codec: "hevc".into(),
+            },
+        )
+        .unwrap();
+        let src_pkt = Packet::json(
+            MessageType::ControlCmd,
+            260,
+            &ControlCommand::SetAudioSource {
+                source: "camcorder".into(),
+            },
+        )
+        .unwrap();
+
+        let (mut tx, mut rx) = tokio::io::duplex(4096);
+        write_packet(&mut tx, &cfg_pkt).await.unwrap();
+        write_packet(&mut tx, &cmd_pkt).await.unwrap();
+        write_packet(&mut tx, &codec_pkt).await.unwrap();
+        write_packet(&mut tx, &src_pkt).await.unwrap();
+        drop(tx);
+
+        let rx_cfg = read_packet(&mut rx).await.unwrap();
+        assert_eq!(rx_cfg.header.msg_type, MessageType::AudioConfig);
+        assert_eq!(rx_cfg.parse_json::<AudioConfig>().unwrap(), cfg);
+
+        let rx_cmd = read_packet(&mut rx).await.unwrap();
+        assert_eq!(rx_cmd.header.msg_type, MessageType::ControlCmd);
+        assert_eq!(
+            rx_cmd.parse_json::<ControlCommand>().unwrap(),
+            ControlCommand::SetAudio { enabled: true }
+        );
+        let rx_codec = read_packet(&mut rx).await.unwrap();
+        assert_eq!(
+            rx_codec.parse_json::<ControlCommand>().unwrap(),
+            ControlCommand::SetCodec {
+                codec: "hevc".into()
+            }
+        );
+        let rx_src = read_packet(&mut rx).await.unwrap();
+        assert_eq!(
+            rx_src.parse_json::<ControlCommand>().unwrap(),
+            ControlCommand::SetAudioSource {
+                source: "camcorder".into()
+            }
+        );
     }
 }

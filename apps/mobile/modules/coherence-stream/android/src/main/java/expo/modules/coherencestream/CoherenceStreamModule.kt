@@ -42,6 +42,19 @@ class CoherenceStreamModule : Module() {
       StreamerRegistry.active?.stopListening()
     }
 
+    AsyncFunction("shutdownApp") {
+      StreamerRegistry.active?.shutdownCompletely()
+      StreamerRegistry.active = null
+      appContext.reactContext?.let { ctx ->
+        CoherenceForegroundService.sync(ctx, active = false)
+      }
+      appContext.currentActivity?.let { activity ->
+        activity.runOnUiThread {
+          activity.finishAndRemoveTask()
+        }
+      }
+    }
+
     AsyncFunction("disconnectClient") {
       StreamerRegistry.active?.disconnectClient()
     }
@@ -73,6 +86,18 @@ class CoherenceStreamModule : Module() {
       ensureStreamer().setMirror(enabled)
     }
 
+    AsyncFunction("setAudioEnabled") { enabled: Boolean ->
+      ensureStreamer().setAudioEnabled(enabled)
+    }
+
+    AsyncFunction("setAudioSource") { source: String ->
+      ensureStreamer().setAudioSource(source)
+    }
+
+    AsyncFunction("setCodec") { codec: String ->
+      ensureStreamer().setCodec(codec)
+    }
+
     AsyncFunction("setRotationOffset") { degrees: Int ->
       ensureStreamer().setRotationOffset(degrees)
     }
@@ -95,6 +120,10 @@ class CoherenceStreamModule : Module() {
 
     AsyncFunction("setAuthPin") { pin: String? ->
       ensureStreamer().setAuthPin(pin)
+    }
+
+    AsyncFunction("pairWithDesktop") { payloadUri: String ->
+      ensureStreamer().pairWithDesktop(payloadUri)
     }
 
     AsyncFunction("requestIdr") {
@@ -167,15 +196,21 @@ class CoherenceStreamModule : Module() {
 
     View(CoherencePreviewView::class) {
       Prop("active") { view: CoherencePreviewView, active: Boolean? ->
-        view.onSurfaceAvailable = { surface ->
-          StreamerRegistry.active?.setPreviewSurface(if (active != false) surface else null)
+        view.attachSurfaceListener { surface ->
+          StreamerRegistry.active?.setPreviewSurface(surface)
         }
-        if (active == false) {
-          StreamerRegistry.active?.setPreviewSurface(null)
-        }
+        view.setActive(active != false)
       }
       Prop("mirrored") { view: CoherencePreviewView, mirrored: Boolean? ->
         view.setMirrored(mirrored ?: false)
+      }
+    }
+
+    View(CoherenceQrScannerView::class) {
+      Events("onQrScanned")
+
+      Prop("active") { view: CoherenceQrScannerView, active: Boolean? ->
+        view.setActive(active != false)
       }
     }
   }

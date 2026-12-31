@@ -6,6 +6,9 @@ pub struct VcamStatus {
     pub registered: bool,
     pub needs_update: bool,
     pub needs_browser_restart: bool,
+    pub win11_supported: bool,
+    pub camera_mode: String,
+    pub mf_active: bool,
     pub device_name: String,
     pub dll_path: Option<String>,
     pub message: String,
@@ -21,6 +24,8 @@ mod platform {
     use std::ptr;
 
     const VCAM_DLL_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/coherence_vcam.dll"));
+    const VCAM_MF_DLL_BYTES: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/coherence_vcam_mf.dll"));
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     const HKEY_LOCAL_MACHINE: *mut c_void = 0x8000_0002usize as *mut c_void;
@@ -28,9 +33,16 @@ mod platform {
     const REG_SZ: u32 = 1;
     const REG_EXPAND_SZ: u32 = 2;
 
-    const CLSID_CATEGORY_INSTANCE_KEY: &str = "SOFTWARE\\Classes\\CLSID\\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\\Instance\\Coherence Camera";
-    const CLSID_CATEGORY_GUID_KEY: &str = "SOFTWARE\\Classes\\CLSID\\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\\Instance\\{7E4C9A10-3F2B-4D8E-9A5C-1D6F8B2E4747}";
-    const CLSID_INPROC_KEY: &str = "SOFTWARE\\Classes\\CLSID\\{7E4C9A10-3F2B-4D8E-9A5C-1D6F8B2E4747}\\InprocServer32";
+    const CLSID_CATEGORY_INSTANCE_KEY: &str =
+        "SOFTWARE\\Classes\\CLSID\\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\\Instance\\Coherence Camera";
+    const CLSID_CATEGORY_GUID_KEY: &str =
+        "SOFTWARE\\Classes\\CLSID\\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\\Instance\\{7E4C9A10-3F2B-4D8E-9A5C-1D6F8B2E4747}";
+    const CLSID_INPROC_KEY: &str =
+        "SOFTWARE\\Classes\\CLSID\\{7E4C9A10-3F2B-4D8E-9A5C-1D6F8B2E4747}\\InprocServer32";
+    const CLSID_MF_INPROC_KEY: &str =
+        "SOFTWARE\\Classes\\CLSID\\{7E4C9A12-3F2B-4D8E-9A5C-1D6F8B2E4747}\\InprocServer32";
+    const CLSID_MF_SOURCE_ID: &str = "{7E4C9A12-3F2B-4D8E-9A5C-1D6F8B2E4747}";
+    const WIN_VER_KEY: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
 
     #[link(name = "advapi32")]
     unsafe extern "system" {
@@ -70,8 +82,11 @@ mod platform {
         }
     }
 
-    fn hklm_read_default_string(subkey: &str) -> Option<String> {
+    fn hklm_read_string_value(subkey: &str, value_name: Option<&str>) -> Option<String> {
         let wide = to_wide(subkey);
+        let val_wide = value_name.map(to_wide);
+        let val_ptr = val_wide.as_ref().map_or(ptr::null(), |v| v.as_ptr());
+
         let mut hkey: *mut c_void = ptr::null_mut();
         let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide.as_ptr(), 0, KEY_READ, &mut hkey) };
         if rc != 0 {
@@ -83,7 +98,7 @@ mod platform {
         let q1 = unsafe {
             RegQueryValueExW(
                 hkey,
-                ptr::null(),
+                val_ptr,
                 ptr::null_mut(),
                 &mut value_type,
                 ptr::null_mut(),
@@ -97,16 +112,16 @@ mod platform {
             return None;
         }
 
-        let u16_len = (byte_len as usize).div_ceil(2);
-        let mut buf = vec![0u16; u16_len];
+        let mut buf = vec![0u16; (byte_len as usize / 2) + 2];
+        let mut actual_len = (buf.len() * 2) as u32;
         let q2 = unsafe {
             RegQueryValueExW(
                 hkey,
-                ptr::null(),
+                val_ptr,
                 ptr::null_mut(),
                 &mut value_type,
                 buf.as_mut_ptr() as *mut u8,
-                &mut byte_len,
+                &mut actual_len,
             )
         };
         unsafe {
@@ -119,6 +134,10 @@ mod platform {
         Some(String::from_utf16_lossy(&buf[..end]))
     }
 
+    fn hklm_read_default_string(subkey: &str) -> Option<String> {
+        hklm_read_string_value(subkey, None)
+    }
+
     fn target_dll_path() -> PathBuf {
         let program_data =
             std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_string());
@@ -127,73 +146,333 @@ mod platform {
             .join("coherence_vcam.dll")
     }
 
+    fn target_mf_dll_path() -> PathBuf {
+        let program_data =
+            std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_string());
+        PathBuf::from(program_data)
+            .join("Coherence")
+            .join("coherence_vcam_mf.dll")
+    }
+
+    fn windows_build_number() -> u32 {
+        hklm_read_string_value(WIN_VER_KEY, Some("CurrentBuildNumber"))
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+    }
+
+    pub fn is_windows_11() -> bool {
+        windows_build_number() >= 22000
+    }
+
     fn ps_escape(s: &str) -> String {
         s.replace('\'', "''")
     }
 
-    pub fn query_status() -> VcamStatus {
-        let has_category = hklm_key_exists(CLSID_CATEGORY_INSTANCE_KEY)
-            || hklm_key_exists(CLSID_CATEGORY_GUID_KEY);
-        let inproc_path = hklm_read_default_string(CLSID_INPROC_KEY);
-        let expected_path = target_dll_path();
-
-        let (registered, needs_update, message) = match (&inproc_path, has_category) {
-            (Some(reg_path), true) if Path::new(reg_path).exists() => {
-                let bytes_match = std::fs::read(reg_path)
-                    .map(|existing| existing == VCAM_DLL_BYTES)
-                    .unwrap_or(false);
-                let path_matches = Path::new(reg_path)
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&expected_path.to_string_lossy());
-                if bytes_match && path_matches {
-                    (
-                        true,
-                        false,
-                        "Coherence Camera is registered for Chrome, Meet, Zoom, Discord, and OBS."
-                            .to_string(),
-                    )
-                } else {
-                    (
-                        true,
-                        true,
-                        "Coherence Camera is registered, and an updated build is available."
-                            .to_string(),
-                    )
-                }
+    fn is_browser_locked_old_dll() -> bool {
+        let program_data =
+            std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_string());
+        let dir = PathBuf::from(program_data).join("Coherence");
+        for name in ["coherence_vcam.dll.old", "coherence_vcam_mf.dll.old"] {
+            let old = dir.join(name);
+            if old.exists() && std::fs::remove_file(&old).is_err() {
+                return true;
             }
-            _ => (
+        }
+        false
+    }
+
+    pub fn query_status() -> VcamStatus {
+        let win11 = is_windows_11();
+        let has_ds_category = hklm_key_exists(CLSID_CATEGORY_INSTANCE_KEY)
+            || hklm_key_exists(CLSID_CATEGORY_GUID_KEY);
+        let inproc_ds = hklm_read_default_string(CLSID_INPROC_KEY);
+        let inproc_mf = hklm_read_default_string(CLSID_MF_INPROC_KEY);
+        let expected_ds = target_dll_path();
+        let expected_mf = target_mf_dll_path();
+
+        let mf_registered = win11
+            && inproc_mf
+                .as_ref()
+                .map(|p| Path::new(p).exists())
+                .unwrap_or(false);
+        let ds_registered = inproc_ds
+            .as_ref()
+            .map(|p| Path::new(p).exists() && has_ds_category)
+            .unwrap_or(false);
+
+        let camera_mode = if mf_registered {
+            "mf".to_string()
+        } else {
+            "directshow".to_string()
+        };
+
+        let (registered, needs_update, dll_path, message) = if mf_registered {
+            let mf_path = inproc_mf.clone().unwrap_or_default();
+            let mf_bytes_ok = std::fs::read(&mf_path)
+                .map(|b| b == VCAM_MF_DLL_BYTES)
+                .unwrap_or(false);
+            let ds_bytes_ok = inproc_ds
+                .as_ref()
+                .and_then(|p| std::fs::read(p).ok())
+                .map(|b| b == VCAM_DLL_BYTES)
+                .unwrap_or(false);
+            let path_ok = Path::new(&mf_path)
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&expected_mf.to_string_lossy());
+            if mf_bytes_ok && ds_bytes_ok && path_ok {
+                (
+                    true,
+                    false,
+                    inproc_mf,
+                    "Coherence Camera is active in Windows 11 Media Foundation mode (Works in New Teams, Windows Camera & browsers)."
+                        .to_string(),
+                )
+            } else {
+                (
+                    true,
+                    true,
+                    inproc_mf,
+                    "Windows 11 Media Foundation camera update available.".to_string(),
+                )
+            }
+        } else if ds_registered {
+            let reg_path = inproc_ds.clone().unwrap_or_default();
+            let bytes_match = std::fs::read(&reg_path)
+                .map(|existing| existing == VCAM_DLL_BYTES)
+                .unwrap_or(false);
+            let path_matches = Path::new(&reg_path)
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&expected_ds.to_string_lossy());
+            if bytes_match && path_matches {
+                (
+                    true,
+                    false,
+                    inproc_ds,
+                    "Coherence Camera is registered for Chrome, Meet, Zoom, Discord, and OBS."
+                        .to_string(),
+                )
+            } else {
+                (
+                    true,
+                    true,
+                    inproc_ds,
+                    "Coherence Camera & Coherence Audio update available.".to_string(),
+                )
+            }
+        } else {
+            (
                 false,
-                true,
+                false,
+                None,
                 "Enable Coherence Camera so browsers and video apps can select it as a webcam."
                     .to_string(),
-            ),
+            )
+        };
+
+        let mf_active = is_mf_session_running();
+        let locked_old = is_browser_locked_old_dll();
+        let final_message = if locked_old {
+            "Driver updated. Restart Chrome/Edge/Meet once so it loads the new Coherence Camera."
+                .to_string()
+        } else {
+            message
         };
 
         VcamStatus {
             supported: true,
             registered,
             needs_update,
-            needs_browser_restart: false,
+            needs_browser_restart: locked_old,
+            win11_supported: win11,
+            camera_mode,
+            mf_active,
             device_name: "Coherence Camera".to_string(),
-            dll_path: inproc_path,
-            message,
+            dll_path,
+            message: final_message,
         }
     }
 
-    pub fn install() -> Result<VcamStatus, String> {
+    static MF_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static MF_STOP_FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    pub fn is_mf_session_running() -> bool {
+        MF_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn ensure_mf_session_started() {
+        if !is_windows_11() {
+            return;
+        }
+        let status = query_status();
+        if status.camera_mode != "mf" || !status.registered {
+            return;
+        }
+        if MF_ACTIVE.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        MF_STOP_FLAG.store(false, std::sync::atomic::Ordering::Release);
+        std::thread::Builder::new()
+            .name("coherence-mf-vcam-host".into())
+            .spawn(|| {
+                run_mf_virtual_camera_host();
+                MF_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+            })
+            .ok();
+    }
+
+    pub fn stop_mf_session() {
+        MF_STOP_FLAG.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn run_mf_virtual_camera_host() {
+        #[repr(C)]
+        struct Guid {
+            data1: u32,
+            data2: u16,
+            data3: u16,
+            data4: [u8; 8],
+        }
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+        const COINIT_APARTMENTTHREADED: u32 = 0x2;
+        const MF_VIRTUAL_CAMERA_TYPE_SOFTWARE: u32 = 0;
+        const MF_VIRTUAL_CAMERA_LIFETIME_SESSION: u32 = 0;
+        const MF_VIRTUAL_CAMERA_ACCESS_CURRENT_USER: u32 = 0;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryExW(
+                lp_lib_file_name: *const u16,
+                h_file: *mut c_void,
+                dw_flags: u32,
+            ) -> *mut c_void;
+            fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+            fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+        }
+        #[link(name = "ole32")]
+        unsafe extern "system" {
+            fn CoInitializeEx(pv_reserved: *const c_void, dw_co_init: u32) -> i32;
+            fn CoUninitialize();
+        }
+        #[link(name = "mfplat")]
+        unsafe extern "system" {
+            fn MFStartup(version: u32, dw_flags: u32) -> i32;
+            fn MFShutdown() -> i32;
+        }
+
+        #[repr(C)]
+        struct IUnknownVtbl {
+            _query_interface:
+                unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
+            _add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+            release: unsafe extern "system" fn(*mut c_void) -> u32,
+        }
+        #[repr(C)]
+        struct ImfVirtualCameraVtblPartial {
+            _head: [*const c_void; 33],
+            _add_device_source_info: *const c_void,
+            _add_property: *const c_void,
+            _add_registry_entry: *const c_void,
+            start: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
+            stop: unsafe extern "system" fn(*mut c_void) -> i32,
+            remove: unsafe extern "system" fn(*mut c_void) -> i32,
+        }
+
+        type FnCreateVirtualCamera = unsafe extern "system" fn(
+            u32,
+            u32,
+            u32,
+            *const u16,
+            *const u16,
+            *const Guid,
+            u32,
+            *mut *mut c_void,
+        ) -> i32;
+
+        unsafe {
+            let co = CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED);
+            let _ = MFStartup(0x0002_0070, 0);
+            let dll_w = to_wide("mfsensorgroup.dll");
+            let mod_h =
+                LoadLibraryExW(dll_w.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if !mod_h.is_null() {
+                let proc = GetProcAddress(mod_h, b"MFCreateVirtualCamera\0".as_ptr());
+                if !proc.is_null() {
+                    let create_fn: FnCreateVirtualCamera = std::mem::transmute(proc);
+                    let name_w = to_wide("Coherence Camera");
+                    let src_w = to_wide(CLSID_MF_SOURCE_ID);
+                    let mut vcam: *mut c_void = ptr::null_mut();
+                    let hr = create_fn(
+                        MF_VIRTUAL_CAMERA_TYPE_SOFTWARE,
+                        MF_VIRTUAL_CAMERA_LIFETIME_SESSION,
+                        MF_VIRTUAL_CAMERA_ACCESS_CURRENT_USER,
+                        name_w.as_ptr(),
+                        src_w.as_ptr(),
+                        ptr::null(),
+                        0,
+                        &mut vcam,
+                    );
+                    if hr >= 0 && !vcam.is_null() {
+                        let vtbl = *(vcam as *const *const ImfVirtualCameraVtblPartial);
+                        let start_hr = ((*vtbl).start)(vcam, ptr::null_mut());
+                        if start_hr >= 0 {
+                            while !MF_STOP_FLAG.load(std::sync::atomic::Ordering::Acquire) {
+                                std::thread::sleep(std::time::Duration::from_millis(200));
+                            }
+                            let _ = ((*vtbl).stop)(vcam);
+                            let _ = ((*vtbl).remove)(vcam);
+                        }
+                        let unk_vtbl = *(vcam as *const *const IUnknownVtbl);
+                        ((*unk_vtbl).release)(vcam);
+                    }
+                }
+                FreeLibrary(mod_h);
+            }
+            let _ = MFShutdown();
+            if co >= 0 {
+                CoUninitialize();
+            }
+        }
+    }
+
+    pub fn install_with_mode(mode: Option<&str>) -> Result<VcamStatus, String> {
+        let target_mode = match mode {
+            Some("mf") if is_windows_11() => "mf",
+            _ => "directshow",
+        };
         let target_dll = target_dll_path();
+        let target_mf_dll = target_mf_dll_path();
         let target_dir = target_dll
             .parent()
             .ok_or_else(|| "Invalid virtual camera destination path".to_string())?;
 
         let temp_dir = std::env::temp_dir();
         let stage_dll = temp_dir.join("coherence_vcam_stage.dll");
+        let stage_mf_dll = temp_dir.join("coherence_vcam_mf_stage.dll");
         let script_path = temp_dir.join("coherence_install_vcam.ps1");
         let moved_marker = temp_dir.join("coherence_vcam_locked.flag");
         let _ = std::fs::remove_file(&moved_marker);
 
         std::fs::write(&stage_dll, VCAM_DLL_BYTES)
             .map_err(|e| format!("Failed to stage coherence_vcam.dll: {e}"))?;
+        std::fs::write(&stage_mf_dll, VCAM_MF_DLL_BYTES)
+            .map_err(|e| format!("Failed to stage coherence_vcam_mf.dll: {e}"))?;
+
+        stop_mf_session();
+
+        let register_mf_line = if target_mode == "mf" {
+            concat!(
+                "$p2 = Start-Process -FilePath \"$env:SystemRoot\\System32\\regsvr32.exe\" -ArgumentList @('/s', $dstMf) -Wait -PassThru -NoNewWindow\r\n",
+                "if ($p2.ExitCode -ne 0) { throw \"MF regsvr32 failed with exit code $($p2.ExitCode)\" }\r\n",
+                "Remove-Item -LiteralPath 'HKLM:\\SOFTWARE\\Classes\\CLSID\\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\\Instance\\Coherence Camera' -Recurse -Force -ErrorAction SilentlyContinue\r\n",
+                "Remove-Item -LiteralPath 'HKLM:\\SOFTWARE\\Classes\\CLSID\\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\\Instance\\{7E4C9A10-3F2B-4D8E-9A5C-1D6F8B2E4747}' -Recurse -Force -ErrorAction SilentlyContinue\r\n"
+            )
+        } else {
+            concat!(
+                "if (Test-Path -LiteralPath $dstMf) {\r\n",
+                "    Start-Process -FilePath \"$env:SystemRoot\\System32\\regsvr32.exe\" -ArgumentList @('/s', '/u', $dstMf) -Wait -NoNewWindow | Out-Null\r\n",
+                "}\r\n"
+            )
+        };
 
         let script = format!(
             concat!(
@@ -201,28 +480,35 @@ mod platform {
                 "$dir = '{}'\r\n",
                 "$dst = '{}'\r\n",
                 "$src = '{}'\r\n",
+                "$dstMf = '{}'\r\n",
+                "$srcMf = '{}'\r\n",
                 "$marker = '{}'\r\n",
                 "New-Item -ItemType Directory -Force -Path $dir | Out-Null\r\n",
-                "if (Test-Path -LiteralPath $dst) {{\r\n",
-                "    try {{\r\n",
-                "        Copy-Item -LiteralPath $src -Destination $dst -Force\r\n",
-                "    }} catch {{\r\n",
-                "        $old = \"$dst.old\"\r\n",
-                "        if (Test-Path -LiteralPath $old) {{ Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }}\r\n",
-                "        Move-Item -LiteralPath $dst -Destination $old -Force\r\n",
-                "        Copy-Item -LiteralPath $src -Destination $dst -Force\r\n",
-                "        '1' | Set-Content -LiteralPath $marker -Encoding Ascii\r\n",
+                "foreach ($pair in @(@($src, $dst), @($srcMf, $dstMf))) {{\r\n",
+                "    $s = $pair[0]; $d = $pair[1]\r\n",
+                "    if (Test-Path -LiteralPath $d) {{\r\n",
+                "        try {{ Copy-Item -LiteralPath $s -Destination $d -Force }} catch {{\r\n",
+                "            $old = \"$d.old\"\r\n",
+                "            if (Test-Path -LiteralPath $old) {{ Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }}\r\n",
+                "            Move-Item -LiteralPath $d -Destination $old -Force\r\n",
+                "            Copy-Item -LiteralPath $s -Destination $d -Force\r\n",
+                "            '1' | Set-Content -LiteralPath $marker -Encoding Ascii\r\n",
+                "        }}\r\n",
+                "    }} else {{\r\n",
+                "        Copy-Item -LiteralPath $s -Destination $d -Force\r\n",
                 "    }}\r\n",
-                "}} else {{\r\n",
-                "    Copy-Item -LiteralPath $src -Destination $dst -Force\r\n",
                 "}}\r\n",
                 "$p = Start-Process -FilePath \"$env:SystemRoot\\System32\\regsvr32.exe\" -ArgumentList @('/s', $dst) -Wait -PassThru -NoNewWindow\r\n",
-                "if ($p.ExitCode -ne 0) {{ throw \"regsvr32 failed with exit code $($p.ExitCode)\" }}\r\n"
+                "if ($p.ExitCode -ne 0) {{ throw \"regsvr32 failed with exit code $($p.ExitCode)\" }}\r\n",
+                "{}\r\n"
             ),
             ps_escape(&target_dir.to_string_lossy()),
             ps_escape(&target_dll.to_string_lossy()),
             ps_escape(&stage_dll.to_string_lossy()),
+            ps_escape(&target_mf_dll.to_string_lossy()),
+            ps_escape(&stage_mf_dll.to_string_lossy()),
             ps_escape(&moved_marker.to_string_lossy()),
+            register_mf_line,
         );
 
         std::fs::write(&script_path, script)
@@ -241,6 +527,7 @@ mod platform {
 
         let was_locked = moved_marker.exists();
         let _ = std::fs::remove_file(&stage_dll);
+        let _ = std::fs::remove_file(&stage_mf_dll);
         let _ = std::fs::remove_file(&script_path);
         let _ = std::fs::remove_file(&moved_marker);
 
@@ -254,10 +541,13 @@ mod platform {
             });
         }
 
+        if target_mode == "mf" {
+            ensure_mf_session_started();
+        }
         let mut status = query_status();
         if !status.registered {
             return Err(
-                "Registration completed without an HKLM DirectShow entry. Try running Coherence as administrator once."
+                "Registration completed without an HKLM driver entry. Try running Coherence as administrator once."
                     .to_string(),
             );
         }
@@ -268,10 +558,19 @@ mod platform {
         Ok(status)
     }
 
+    pub fn install() -> Result<VcamStatus, String> {
+        let cur = query_status();
+        install_with_mode(Some(&cur.camera_mode))
+    }
+
     pub fn uninstall() -> Result<VcamStatus, String> {
+        stop_mf_session();
         let existing_path = hklm_read_default_string(CLSID_INPROC_KEY)
             .map(PathBuf::from)
             .unwrap_or_else(target_dll_path);
+        let existing_mf = hklm_read_default_string(CLSID_MF_INPROC_KEY)
+            .map(PathBuf::from)
+            .unwrap_or_else(target_mf_dll_path);
 
         let temp_dir = std::env::temp_dir();
         let script_path = temp_dir.join("coherence_uninstall_vcam.ps1");
@@ -279,13 +578,16 @@ mod platform {
             concat!(
                 "$ErrorActionPreference = 'Stop'\r\n",
                 "$dst = '{}'\r\n",
-                "if (Test-Path -LiteralPath $dst) {{\r\n",
-                "    $p = Start-Process -FilePath \"$env:SystemRoot\\System32\\regsvr32.exe\" -ArgumentList @('/s', '/u', $dst) -Wait -PassThru -NoNewWindow\r\n",
-                "    if ($p.ExitCode -ne 0) {{ throw \"regsvr32 /u failed with exit code $($p.ExitCode)\" }}\r\n",
-                "    Remove-Item -LiteralPath $dst -Force -ErrorAction SilentlyContinue\r\n",
+                "$dstMf = '{}'\r\n",
+                "foreach ($f in @($dst, $dstMf)) {{\r\n",
+                "    if (Test-Path -LiteralPath $f) {{\r\n",
+                "        Start-Process -FilePath \"$env:SystemRoot\\System32\\regsvr32.exe\" -ArgumentList @('/s', '/u', $f) -Wait -NoNewWindow | Out-Null\r\n",
+                "        Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue\r\n",
+                "    }}\r\n",
                 "}}\r\n"
             ),
             ps_escape(&existing_path.to_string_lossy()),
+            ps_escape(&existing_mf.to_string_lossy()),
         );
 
         std::fs::write(&script_path, script)
@@ -309,31 +611,131 @@ mod platform {
         }
         Ok(query_status())
     }
+
+    pub fn install_vb_cable() -> Result<(), String> {
+        let temp_dir = std::env::temp_dir().join("coherence-vbcable");
+        let zip_path = temp_dir.join("VBCABLE_Driver_Pack45.zip");
+        let script_path = std::env::temp_dir().join("coherence_install_vbcable.ps1");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir)
+            .map_err(|e| format!("Failed to prepare VB-CABLE temp directory: {e}"))?;
+
+        let script = format!(
+            concat!(
+                "$ErrorActionPreference = 'Stop'\r\n",
+                "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12\r\n",
+                "$url = 'https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack45.zip'\r\n",
+                "$zip = '{}'\r\n",
+                "$dest = '{}'\r\n",
+                "Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip\r\n",
+                "Expand-Archive -LiteralPath $zip -DestinationPath $dest -Force\r\n",
+                "$exe = Join-Path $dest 'VBCABLE_Setup_x64.exe'\r\n",
+                "if (-not (Test-Path -LiteralPath $exe)) {{ $exe = Join-Path $dest 'VBCABLE_Setup.exe' }}\r\n",
+                "if (-not (Test-Path -LiteralPath $exe)) {{ throw 'VB-CABLE installer executable not found in archive.' }}\r\n",
+                "$sig = Get-AuthenticodeSignature -FilePath $exe\r\n",
+                "if ($sig.Status -ne 'Valid' -or ($sig.SignerCertificate.Subject -notmatch 'VB-Audio|BUREL VINCENT')) {{\r\n",
+                "    throw \"Authenticode signature verification failed ($($sig.Status): $($sig.SignerCertificate.Subject)).\"\r\n",
+                "}}\r\n",
+                "$p = Start-Process -FilePath $exe -Verb RunAs -Wait -PassThru -ArgumentList @('-i', '-h')\r\n",
+                "if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {{ throw \"VB-CABLE setup exited with $($p.ExitCode)\" }}\r\n"
+            ),
+            ps_escape(&zip_path.to_string_lossy()),
+            ps_escape(&temp_dir.to_string_lossy()),
+        );
+
+        std::fs::write(&script_path, script)
+            .map_err(|e| format!("Failed to write VB-CABLE installer script: {e}"))?;
+
+        let output = Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                &script_path.to_string_lossy(),
+            ])
+            .output()
+            .map_err(|e| format!("Failed to launch VB-CABLE setup: {e}"));
+
+        let _ = std::fs::remove_file(&script_path);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        let output = output?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "VB-CABLE installation was cancelled or failed.".to_string()
+            } else {
+                format!("VB-CABLE installation failed: {stderr}")
+            });
+        }
+        Ok(())
+    }
 }
 
 #[cfg(not(windows))]
 mod platform {
     use super::VcamStatus;
 
+    pub fn ensure_mf_session_started() {}
+    pub fn stop_mf_session() {}
+
+    fn is_browser_locked_old_dll() -> bool {
+        let program_data =
+            std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_string());
+        let dir = PathBuf::from(program_data).join("Coherence");
+        for name in ["coherence_vcam.dll.old", "coherence_vcam_mf.dll.old"] {
+            let old = dir.join(name);
+            if old.exists() && std::fs::remove_file(&old).is_err() {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn query_status() -> VcamStatus {
+        let linux_v4l = coherence_core::linux_vcam_status_summary();
         VcamStatus {
-            supported: false,
-            registered: false,
+            supported: cfg!(target_os = "linux"),
+            registered: linux_v4l.0,
             needs_update: false,
             needs_browser_restart: false,
+            win11_supported: false,
+            camera_mode: "v4l2loopback".to_string(),
+            mf_active: false,
             device_name: "Coherence Camera".to_string(),
-            dll_path: None,
-            message: "Windows virtual camera driver is only supported on Windows.".to_string(),
+            dll_path: linux_v4l.1,
+            message: linux_v4l.2,
         }
     }
 
     pub fn install() -> Result<VcamStatus, String> {
-        Err("Windows virtual camera is only supported on Windows.".to_string())
+        install_with_mode(None)
+    }
+
+    pub fn install_with_mode(_mode: Option<&str>) -> Result<VcamStatus, String> {
+        #[cfg(target_os = "linux")]
+        {
+            coherence_core::setup_linux_vcam()?;
+            return Ok(query_status());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err("Virtual camera setup not available on this platform.".to_string())
+        }
     }
 
     pub fn uninstall() -> Result<VcamStatus, String> {
-        Err("Windows virtual camera is only supported on Windows.".to_string())
+        Ok(query_status())
+    }
+
+    pub fn install_vb_cable() -> Result<(), String> {
+        Err("VB-CABLE installation is Windows-only; Linux uses user-space PipeWire.".to_string())
     }
 }
 
-pub use platform::{install, query_status, uninstall};
+pub use platform::{
+    ensure_mf_session_started, install, install_vb_cable, install_with_mode, query_status,
+    stop_mf_session, uninstall,
+};

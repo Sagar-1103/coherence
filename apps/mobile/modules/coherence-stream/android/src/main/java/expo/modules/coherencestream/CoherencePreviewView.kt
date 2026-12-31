@@ -12,10 +12,27 @@ internal class CoherencePreviewView(
   appContext: AppContext
 ) : ExpoView(context, appContext) {
   private val surfaceView = SurfaceView(context)
-  internal var onSurfaceAvailable: ((Surface?) -> Unit)? = null
+  private var isActive: Boolean = true
+  private var currentSurface: Surface? = null
+  private var surfaceListener: ((Surface?) -> Unit)? = null
 
   fun setMirrored(mirrored: Boolean) {
     surfaceView.scaleX = if (mirrored) -1f else 1f
+  }
+
+  fun attachSurfaceListener(listener: (Surface?) -> Unit) {
+    surfaceListener = listener
+    dispatchSurfaceState()
+  }
+
+  fun setActive(active: Boolean) {
+    isActive = active
+    dispatchSurfaceState()
+  }
+
+  private fun dispatchSurfaceState() {
+    val surface = if (isActive && currentSurface?.isValid == true) currentSurface else null
+    surfaceListener?.invoke(surface)
   }
 
   init {
@@ -23,15 +40,18 @@ internal class CoherencePreviewView(
     surfaceView.holder.setFixedSize(640, 360)
     surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
       override fun surfaceCreated(holder: SurfaceHolder) {
-        onSurfaceAvailable?.invoke(holder.surface)
+        currentSurface = holder.surface
+        dispatchSurfaceState()
       }
 
       override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        onSurfaceAvailable?.invoke(holder.surface)
+        currentSurface = holder.surface
+        dispatchSurfaceState()
       }
 
       override fun surfaceDestroyed(holder: SurfaceHolder) {
-        onSurfaceAvailable?.invoke(null)
+        currentSurface = null
+        surfaceListener?.invoke(null)
       }
     })
     addView(surfaceView)

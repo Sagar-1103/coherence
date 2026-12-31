@@ -53,6 +53,37 @@ async fn collect_windows_interfaces() -> Vec<(Ipv4Addr, Ipv4Addr)> {
 
 #[cfg(not(windows))]
 async fn collect_windows_interfaces() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(output) = tokio::process::Command::new("ip")
+            .args(["-o", "-4", "addr", "show", "up", "scope", "global"])
+            .output()
+            .await
+        {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                let mut found = Vec::new();
+                for line in text.lines() {
+                    for token in line.split_whitespace() {
+                        if let Some((ip_s, prefix_s)) = token.split_once('/') {
+                            if let (Ok(ip), Ok(prefix)) =
+                                (ip_s.parse::<Ipv4Addr>(), prefix_s.parse::<u32>())
+                            {
+                                if is_usable_lan_ipv4(ip) && (1..=30).contains(&prefix) {
+                                    let mask_bits = !0u32 << (32 - prefix);
+                                    let mask = Ipv4Addr::from(mask_bits);
+                                    found.push((ip, compute_broadcast(ip, mask)));
+                                }
+                            }
+                        }
+                    }
+                }
+                if !found.is_empty() {
+                    return found;
+                }
+            }
+        }
+    }
     Vec::new()
 }
 
@@ -114,6 +145,31 @@ async fn collect_probe_interfaces() -> Vec<(Option<Ipv4Addr>, Vec<Ipv4Addr>)> {
     // Fallback unbound socket for general broadcast when adapter enumeration misses an interface.
     result.push((None, vec![Ipv4Addr::BROADCAST]));
     result
+}
+
+/// Returns reachable local LAN IPv4 addresses sorted with common Wi-Fi/LAN subnets first.
+pub async fn collect_local_ipv4_addresses() -> Vec<Ipv4Addr> {
+    let mut ips: Vec<Ipv4Addr> = collect_probe_interfaces()
+        .await
+        .into_iter()
+        .filter_map(|(ip, _)| ip)
+        .filter(|ip| is_usable_lan_ipv4(*ip))
+        .collect();
+
+    ips.sort_by_key(|ip| {
+        let o = ip.octets();
+        if o[0] == 192 && o[1] == 168 {
+            0
+        } else if o[0] == 10 {
+            1
+        } else if o[0] == 172 && (16..=31).contains(&o[1]) {
+            2
+        } else {
+            3
+        }
+    });
+    ips.dedup();
+    ips
 }
 
 /// Scans the local Wi-Fi/LAN subnet for listening Coherence Mobile instances via UDP broadcast probes.

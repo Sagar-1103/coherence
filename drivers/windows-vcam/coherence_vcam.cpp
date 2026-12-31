@@ -28,6 +28,11 @@ static const GUID CLSID_CoherenceVcam = {
     0x7e4c9a10, 0x3f2b, 0x4d8e, {0x9a, 0x5c, 0x1d, 0x6f, 0x8b, 0x2e, 0x47, 0x47}
 };
 
+// {7E4C9A11-3F2B-4D8E-9A5C-1D6F8B2E4747}
+static const GUID CLSID_CoherenceAudio = {
+    0x7e4c9a11, 0x3f2b, 0x4d8e, {0x9a, 0x5c, 0x1d, 0x6f, 0x8b, 0x2e, 0x47, 0x47}
+};
+
 // Some SDK configurations omit MEDIASUBTYPE_NV12 in uuids.h unless ksmedia is included.
 // Standard NV12 FOURCC GUID: 3231564E-0000-0010-8000-00AA00389B71
 static const GUID CLSID_CoherenceSubtypeNV12 = {
@@ -38,11 +43,15 @@ namespace {
 
 constexpr wchar_t kFilterName[] = L"Coherence Camera";
 constexpr wchar_t kPinName[] = L"Capture";
-constexpr wchar_t kShmName[] = L"Local\\CoherenceVcamFrameV2";
-constexpr uint32_t kShmMagic = 0x43485632; // "CHV2"
-constexpr uint32_t kShmVersion = 2;
-constexpr uint32_t kMaxShmWidth = 1920;
-constexpr uint32_t kMaxShmHeight = 1080;
+constexpr wchar_t kShmName[] = L"Local\\CoherenceVcamFrameV3";
+constexpr wchar_t kDemandShmName[] = L"Local\\CoherenceVcamDemandV2";
+constexpr uint32_t kShmMagic = 0x43485633; // "CHV3"
+constexpr uint32_t kShmVersion = 3;
+constexpr uint32_t kDemandMagic = 0x43484432; // "CHD2"
+constexpr uint32_t kDemandVersion = 2;
+constexpr uint32_t kShmFlagFill = 1U << 0;
+constexpr uint32_t kMaxShmWidth = 3840;
+constexpr uint32_t kMaxShmHeight = 2160;
 constexpr size_t kMaxShmDataBytes = (kMaxShmWidth * kMaxShmHeight * 3) / 2;
 
 #pragma pack(push, 1)
@@ -51,7 +60,7 @@ struct CoherenceVcamSlot {
     uint32_t width;
     uint32_t height;
     uint32_t format; // 1 = I420
-    uint32_t reserved;
+    uint32_t flags;
     uint64_t timestamp_us;
     uint8_t data[kMaxShmDataBytes];
 };
@@ -64,7 +73,60 @@ struct CoherenceVcamShm {
     volatile uint64_t global_seq;
     CoherenceVcamSlot slots[2];
 };
+
+struct CoherenceVcamDemandShm {
+    uint32_t magic;
+    uint32_t version;
+    volatile LONG consumer_count;
+    volatile LONG requested_width;
+    volatile LONG requested_height;
+    volatile LONG requested_fps;
+};
 #pragma pack(pop)
+
+class DemandTracker {
+public:
+    ~DemandTracker() { SetActive(false); }
+
+    void SetActive(bool active, uint32_t reqW = 0, uint32_t reqH = 0, uint32_t reqFps = 0) {
+        if (active == m_active) return;
+        EnsureOpen();
+        if (m_shm && m_shm->magic == kDemandMagic && m_shm->version == kDemandVersion) {
+            if (active) {
+                InterlockedExchange(&m_shm->requested_width, static_cast<LONG>(reqW));
+                InterlockedExchange(&m_shm->requested_height, static_cast<LONG>(reqH));
+                InterlockedExchange(&m_shm->requested_fps, static_cast<LONG>(reqFps));
+                InterlockedIncrement(&m_shm->consumer_count);
+            } else {
+                LONG next = InterlockedDecrement(&m_shm->consumer_count);
+                if (next <= 0) {
+                    if (next < 0) InterlockedCompareExchange(&m_shm->consumer_count, 0, next);
+                    InterlockedExchange(&m_shm->requested_width, 0);
+                    InterlockedExchange(&m_shm->requested_height, 0);
+                    InterlockedExchange(&m_shm->requested_fps, 0);
+                }
+            }
+        }
+        m_active = active;
+    }
+
+private:
+    void EnsureOpen() {
+        if (m_shm) return;
+        m_mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, kDemandShmName);
+        if (!m_mapping) return;
+        m_shm = static_cast<CoherenceVcamDemandShm*>(
+            MapViewOfFile(m_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(CoherenceVcamDemandShm)));
+        if (!m_shm) {
+            CloseHandle(m_mapping);
+            m_mapping = nullptr;
+        }
+    }
+
+    HANDLE m_mapping = nullptr;
+    CoherenceVcamDemandShm* m_shm = nullptr;
+    bool m_active = false;
+};
 
 enum class PixelFormatKind {
     Nv12,
@@ -83,9 +145,24 @@ constexpr StreamCapSpec kStreamCaps[] = {
     {1280, 720, 30, PixelFormatKind::Nv12},
     {1280, 720, 30, PixelFormatKind::Yuy2},
     {1280, 720, 30, PixelFormatKind::Rgb32},
+    {1280, 720, 60, PixelFormatKind::Nv12},
+    {1280, 720, 60, PixelFormatKind::Yuy2},
+    {1280, 720, 60, PixelFormatKind::Rgb32},
     {1920, 1080, 30, PixelFormatKind::Nv12},
     {1920, 1080, 30, PixelFormatKind::Yuy2},
     {1920, 1080, 30, PixelFormatKind::Rgb32},
+    {1920, 1080, 60, PixelFormatKind::Nv12},
+    {1920, 1080, 60, PixelFormatKind::Yuy2},
+    {1920, 1080, 60, PixelFormatKind::Rgb32},
+    {2560, 1440, 30, PixelFormatKind::Nv12},
+    {2560, 1440, 30, PixelFormatKind::Yuy2},
+    {2560, 1440, 30, PixelFormatKind::Rgb32},
+    {3840, 2160, 30, PixelFormatKind::Nv12},
+    {3840, 2160, 30, PixelFormatKind::Yuy2},
+    {3840, 2160, 30, PixelFormatKind::Rgb32},
+    {848, 480, 30, PixelFormatKind::Nv12},
+    {848, 480, 30, PixelFormatKind::Yuy2},
+    {848, 480, 30, PixelFormatKind::Rgb32},
     {640, 480, 30, PixelFormatKind::Nv12},
     {640, 480, 30, PixelFormatKind::Yuy2},
     {640, 480, 30, PixelFormatKind::Rgb32},
@@ -272,7 +349,7 @@ class ShmReader {
 public:
     ~ShmReader() { Close(); }
 
-    ShmReadResult ReadLatestI420(std::vector<uint8_t>& outI420, int& outW, int& outH) {
+    ShmReadResult ReadLatestI420(std::vector<uint8_t>& outI420, int& outW, int& outH, bool& outFill) {
         if (!m_view && !TryOpen()) {
             return ShmReadResult::Inactive;
         }
@@ -308,7 +385,7 @@ public:
 
             const uint32_t w = slot.width;
             const uint32_t h = slot.height;
-            if (w < 16 || h < 16 || w > 1920 || h > 1920 || (w & 1) != 0 || (h & 1) != 0) {
+            if (w < 16 || h < 16 || w > 3840 || h > 3840 || (w & 1) != 0 || (h & 1) != 0) {
                 return m_hasFrame ? ShmReadResult::Contended : ShmReadResult::Inactive;
             }
             const size_t needed = (static_cast<size_t>(w) * static_cast<size_t>(h) * 3) / 2;
@@ -316,6 +393,7 @@ public:
                 return ShmReadResult::Inactive;
             }
 
+            const bool fill = (slot.flags & kShmFlagFill) != 0U;
             outI420.resize(needed);
             std::memcpy(outI420.data(), slot.data, needed);
 
@@ -324,6 +402,7 @@ public:
             if (seq1 == seq2 && (seq2 & 1ULL) == 0ULL) {
                 outW = static_cast<int>(w);
                 outH = static_cast<int>(h);
+                outFill = fill;
                 m_lastGlobalSeq = shm->global_seq;
                 m_hasFrame = true;
                 return ShmReadResult::NewFrame;
@@ -472,6 +551,11 @@ struct AspectFitCache {
     int sh = 0;
     int dw = 0;
     int dh = 0;
+    bool fill = false;
+    int sx0 = 0;
+    int sy0 = 0;
+    int cropW = 0;
+    int cropH = 0;
     int fitW = 0;
     int fitH = 0;
     int ox = 0;
@@ -483,58 +567,85 @@ struct AspectFitCache {
     std::vector<int> uvX;
     std::vector<int> uvY;
 
-    void Ensure(int inSw, int inSh, int inDw, int inDh) {
-        if (sw == inSw && sh == inSh && dw == inDw && dh == inDh) return;
+    void Ensure(int inSw, int inSh, int inDw, int inDh, bool inFill) {
+        if (sw == inSw && sh == inSh && dw == inDw && dh == inDh && fill == inFill) return;
         sw = inSw;
         sh = inSh;
         dw = inDw;
         dh = inDh;
+        fill = inFill;
 
-        fitW = dw;
-        fitH = (sh * dw) / sw;
-        if (fitH > dh) {
-            fitH = dh;
-            fitW = (sw * dh) / sh;
+        if (inFill) {
+            if (static_cast<int64_t>(sw) * dh > static_cast<int64_t>(dw) * sh) {
+                cropH = sh;
+                cropW = std::max(2, static_cast<int>((static_cast<int64_t>(sh) * dw) / dh) & ~1);
+                cropW = std::min(cropW, sw);
+                sx0 = ((sw - cropW) / 2) & ~1;
+                sy0 = 0;
+            } else {
+                cropW = sw;
+                cropH = std::max(2, static_cast<int>((static_cast<int64_t>(sw) * dh) / dw) & ~1);
+                cropH = std::min(cropH, sh);
+                sx0 = 0;
+                sy0 = ((sh - cropH) / 2) & ~1;
+            }
+            fitW = dw & ~1;
+            fitH = dh & ~1;
+            ox = 0;
+            oy = 0;
+        } else {
+            sx0 = 0;
+            sy0 = 0;
+            cropW = sw;
+            cropH = sh;
+            fitW = dw;
+            fitH = (sh * dw) / sw;
+            if (fitH > dh) {
+                fitH = dh;
+                fitW = (sw * dh) / sh;
+            }
+            fitW &= ~1;
+            fitH &= ~1;
+            ox = ((dw - fitW) / 2) & ~1;
+            oy = ((dh - fitH) / 2) & ~1;
         }
-        fitW &= ~1;
-        fitH &= ~1;
-        ox = ((dw - fitW) / 2) & ~1;
-        oy = ((dh - fitH) / 2) & ~1;
 
-        if (fitW < 2 || fitH < 2) return;
+        if (fitW < 2 || fitH < 2 || cropW < 2 || cropH < 2) return;
 
         yX0.resize(static_cast<size_t>(fitW));
         yWX.resize(static_cast<size_t>(fitW));
         for (int x = 0; x < fitW; ++x) {
-            const int fp = (x * (sw - 1) * 256) / std::max(1, fitW - 1);
-            yX0[static_cast<size_t>(x)] = fp >> 8;
+            const int fp = (x * (cropW - 1) * 256) / std::max(1, fitW - 1);
+            yX0[static_cast<size_t>(x)] = sx0 + (fp >> 8);
             yWX[static_cast<size_t>(x)] = static_cast<uint8_t>(fp & 255);
         }
 
         yY0.resize(static_cast<size_t>(fitH));
         yWY.resize(static_cast<size_t>(fitH));
         for (int y = 0; y < fitH; ++y) {
-            const int fp = (y * (sh - 1) * 256) / std::max(1, fitH - 1);
-            yY0[static_cast<size_t>(y)] = fp >> 8;
+            const int fp = (y * (cropH - 1) * 256) / std::max(1, fitH - 1);
+            yY0[static_cast<size_t>(y)] = sy0 + (fp >> 8);
             yWY[static_cast<size_t>(y)] = static_cast<uint8_t>(fp & 255);
         }
 
         const int fitUvW = fitW / 2;
         const int fitUvH = fitH / 2;
-        const int srcUvW = sw / 2;
-        const int srcUvH = sh / 2;
+        const int cropUvW = cropW / 2;
+        const int cropUvH = cropH / 2;
+        const int sx0Uv = sx0 / 2;
+        const int sy0Uv = sy0 / 2;
         uvX.resize(static_cast<size_t>(fitUvW));
         for (int x = 0; x < fitUvW; ++x) {
-            uvX[static_cast<size_t>(x)] = (x * srcUvW) / fitUvW;
+            uvX[static_cast<size_t>(x)] = sx0Uv + (x * cropUvW) / fitUvW;
         }
         uvY.resize(static_cast<size_t>(fitUvH));
         for (int y = 0; y < fitUvH; ++y) {
-            uvY[static_cast<size_t>(y)] = (y * srcUvH) / fitUvH;
+            uvY[static_cast<size_t>(y)] = sy0Uv + (y * cropUvH) / fitUvH;
         }
     }
 };
 
-// Scales & aspect-fits source I420 into negotiated dst I420 using cached fixed-point bilinear luma.
+// Scales & aspect-fits (or center-crops to fill) source I420 into negotiated dst I420 using cached fixed-point bilinear luma.
 inline void AspectFitI420(
     const uint8_t* src,
     int sw,
@@ -542,6 +653,7 @@ inline void AspectFitI420(
     std::vector<uint8_t>& scratchI420,
     int dw,
     int dh,
+    bool fill,
     AspectFitCache& cache
 ) {
     const size_t dstYSize = static_cast<size_t>(dw) * static_cast<size_t>(dh);
@@ -553,7 +665,7 @@ inline void AspectFitI420(
         return;
     }
 
-    cache.Ensure(sw, sh, dw, dh);
+    cache.Ensure(sw, sh, dw, dh, fill);
     if (cache.fitW < 2 || cache.fitH < 2) return;
 
     uint8_t* dstY = scratchI420.data();
@@ -793,6 +905,7 @@ private:
 
     std::atomic<bool> m_streaming{false};
     std::thread m_worker;
+    DemandTracker m_demand;
 };
 
 class EnumPinsImpl final : public IEnumPins {
@@ -1383,6 +1496,10 @@ HRESULT STDMETHODCALLTYPE CoherenceVcamPin::QuerySupported(REFGUID guidPropSet, 
 
 void CoherenceVcamPin::StartStreaming() {
     if (m_streaming.exchange(true)) return;
+    const uint32_t fps = m_avgTimePerFrame > 0
+        ? static_cast<uint32_t>((10'000'000LL + m_avgTimePerFrame / 2) / m_avgTimePerFrame)
+        : 30U;
+    m_demand.SetActive(true, static_cast<uint32_t>(m_width), static_cast<uint32_t>(m_height), fps);
     if (m_allocator) {
         m_allocator->Commit();
     }
@@ -1391,6 +1508,7 @@ void CoherenceVcamPin::StartStreaming() {
 
 void CoherenceVcamPin::StopStreaming() {
     if (!m_streaming.exchange(false)) return;
+    m_demand.SetActive(false);
     if (m_allocator) {
         m_allocator->Decommit();
     }
@@ -1431,10 +1549,11 @@ void CoherenceVcamPin::PushWorker() {
             const LONG cap = sample->GetSize();
             if (SUCCEEDED(sample->GetPointer(&outPtr)) && outPtr != nullptr && cap > 0) {
                 int sw = 0, sh = 0;
+                bool fillFraming = false;
                 const uint8_t* srcPtr = nullptr;
-                const ShmReadResult readRes = reader.ReadLatestI420(rawI420, sw, sh);
+                const ShmReadResult readRes = reader.ReadLatestI420(rawI420, sw, sh, fillFraming);
                 if (readRes == ShmReadResult::NewFrame) {
-                    AspectFitI420(rawI420.data(), sw, sh, fitI420, m_width, m_height, fitCache);
+                    AspectFitI420(rawI420.data(), sw, sh, fitI420, m_width, m_height, fillFraming, fitCache);
                     hasLiveFit = true;
                     fitTargetW = m_width;
                     fitTargetH = m_height;
@@ -1495,11 +1614,626 @@ void CoherenceVcamPin::PushWorker() {
     CoUninitialize();
 }
 
+// ---------------- Coherence Audio DirectShow Filter ----------------
+
+constexpr wchar_t kAudioFilterName[] = L"Coherence Audio";
+constexpr wchar_t kAudioPinName[] = L"Capture";
+constexpr wchar_t kAudioShmName[] = L"Local\\CoherenceVcamAudioV1";
+constexpr uint32_t kAudioShmMagic = 0x43484131; // "CHA1"
+constexpr uint32_t kAudioShmVersion = 1;
+constexpr uint32_t kAudioSampleRate = 48000;
+constexpr size_t kAudioRingSamples = 48000;
+constexpr size_t kAudioFrameSamples = 960; // 20 ms mono PCM16
+
+#pragma pack(push, 8)
+struct CoherenceAudioShm {
+    uint32_t magic;
+    uint32_t version;
+    volatile uint32_t active;
+    uint32_t sample_rate;
+    uint16_t channels;
+    uint16_t bits_per_sample;
+    uint32_t _pad;
+    volatile uint64_t write_cursor;
+    int16_t ring[kAudioRingSamples];
+};
+#pragma pack(pop)
+
+class AudioShmReader {
+public:
+    ~AudioShmReader() { Close(); }
+
+    void ReadFrame(int16_t* dst, size_t count) {
+        if (!dst || count == 0) return;
+        if (!EnsureOpen()) {
+            std::memset(dst, 0, count * sizeof(int16_t));
+            return;
+        }
+        const uint32_t active = m_shm->active;
+        MemoryBarrier();
+        if (active == 0) {
+            m_primed = false;
+            std::memset(dst, 0, count * sizeof(int16_t));
+            return;
+        }
+        const uint64_t writeCursor = m_shm->write_cursor;
+        MemoryBarrier();
+
+        if (!m_primed || writeCursor < m_readCursor || (writeCursor - m_readCursor) > 24000) {
+            m_readCursor = (writeCursor >= count * 2) ? (writeCursor - count * 2) : 0;
+            m_primed = true;
+        }
+
+        if (m_readCursor + count <= writeCursor) {
+            for (size_t i = 0; i < count; ++i) {
+                dst[i] = m_shm->ring[(m_readCursor + i) % kAudioRingSamples];
+            }
+            m_readCursor += count;
+        } else {
+            std::memset(dst, 0, count * sizeof(int16_t));
+        }
+    }
+
+private:
+    bool EnsureOpen() {
+        if (m_shm) return true;
+        m_mapping = OpenFileMappingW(FILE_MAP_READ, FALSE, kAudioShmName);
+        if (!m_mapping) return false;
+        m_shm = static_cast<const CoherenceAudioShm*>(
+            MapViewOfFile(m_mapping, FILE_MAP_READ, 0, 0, sizeof(CoherenceAudioShm)));
+        if (!m_shm) {
+            CloseHandle(m_mapping);
+            m_mapping = nullptr;
+            return false;
+        }
+        if (m_shm->magic != kAudioShmMagic || m_shm->version != kAudioShmVersion) {
+            Close();
+            return false;
+        }
+        return true;
+    }
+
+    void Close() {
+        if (m_shm) {
+            UnmapViewOfFile(m_shm);
+            m_shm = nullptr;
+        }
+        if (m_mapping) {
+            CloseHandle(m_mapping);
+            m_mapping = nullptr;
+        }
+        m_primed = false;
+    }
+
+    HANDLE m_mapping = nullptr;
+    const CoherenceAudioShm* m_shm = nullptr;
+    uint64_t m_readCursor = 0;
+    bool m_primed = false;
+};
+
+inline HRESULT BuildAudioMediaType(AM_MEDIA_TYPE** ppmt) {
+    if (!ppmt) return E_POINTER;
+    auto* mt = static_cast<AM_MEDIA_TYPE*>(CoTaskMemAlloc(sizeof(AM_MEDIA_TYPE)));
+    if (!mt) return E_OUTOFMEMORY;
+    std::memset(mt, 0, sizeof(AM_MEDIA_TYPE));
+
+    auto* wfx = static_cast<WAVEFORMATEX*>(CoTaskMemAlloc(sizeof(WAVEFORMATEX)));
+    if (!wfx) {
+        CoTaskMemFree(mt);
+        return E_OUTOFMEMORY;
+    }
+    std::memset(wfx, 0, sizeof(WAVEFORMATEX));
+    wfx->wFormatTag = WAVE_FORMAT_PCM;
+    wfx->nChannels = 1;
+    wfx->nSamplesPerSec = kAudioSampleRate;
+    wfx->wBitsPerSample = 16;
+    wfx->nBlockAlign = 2;
+    wfx->nAvgBytesPerSec = kAudioSampleRate * 2;
+    wfx->cbSize = 0;
+
+    mt->majortype = MEDIATYPE_Audio;
+    mt->subtype = MEDIASUBTYPE_PCM;
+    mt->bFixedSizeSamples = TRUE;
+    mt->bTemporalCompression = FALSE;
+    mt->lSampleSize = 2;
+    mt->formattype = FORMAT_WaveFormatEx;
+    mt->cbFormat = sizeof(WAVEFORMATEX);
+    mt->pbFormat = reinterpret_cast<BYTE*>(wfx);
+    *ppmt = mt;
+    return S_OK;
+}
+
+inline bool IsValidAudioMediaType(const AM_MEDIA_TYPE* pmt) {
+    if (!pmt || !pmt->pbFormat) return false;
+    if (pmt->majortype != MEDIATYPE_Audio || pmt->subtype != MEDIASUBTYPE_PCM) return false;
+    if (pmt->formattype != FORMAT_WaveFormatEx || pmt->cbFormat < sizeof(WAVEFORMATEX)) return false;
+    const auto* wfx = reinterpret_cast<const WAVEFORMATEX*>(pmt->pbFormat);
+    return wfx->wFormatTag == WAVE_FORMAT_PCM &&
+           wfx->nChannels == 1 &&
+           wfx->nSamplesPerSec == kAudioSampleRate &&
+           wfx->wBitsPerSample == 16;
+}
+
+class AudioMediaTypeEnum final : public IEnumMediaTypes {
+public:
+    explicit AudioMediaTypeEnum(ULONG pos = 0) : m_pos(pos) { g_dllRefCount.fetch_add(1); }
+    ~AudioMediaTypeEnum() { g_dllRefCount.fetch_sub(1); }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IEnumMediaTypes) {
+            *ppv = static_cast<IEnumMediaTypes*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(m_ref.fetch_add(1) + 1); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const LONG r = m_ref.fetch_sub(1) - 1;
+        if (r == 0) delete this;
+        return static_cast<ULONG>(r);
+    }
+
+    HRESULT STDMETHODCALLTYPE Next(ULONG cMediaTypes, AM_MEDIA_TYPE** ppMediaTypes, ULONG* pcFetched) override {
+        if (!ppMediaTypes) return E_POINTER;
+        if (pcFetched) *pcFetched = 0;
+        ULONG fetched = 0;
+        if (m_pos == 0 && cMediaTypes > 0) {
+            AM_MEDIA_TYPE* mt = nullptr;
+            if (SUCCEEDED(BuildAudioMediaType(&mt)) && mt) {
+                ppMediaTypes[0] = mt;
+                ++fetched;
+                ++m_pos;
+            }
+        }
+        if (pcFetched) *pcFetched = fetched;
+        return fetched == cMediaTypes ? S_OK : S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE Skip(ULONG cMediaTypes) override {
+        m_pos = std::min<ULONG>(1, m_pos + cMediaTypes);
+        return m_pos < 1 ? S_OK : S_FALSE;
+    }
+    HRESULT STDMETHODCALLTYPE Reset() override {
+        m_pos = 0;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Clone(IEnumMediaTypes** ppEnum) override {
+        if (!ppEnum) return E_POINTER;
+        *ppEnum = new AudioMediaTypeEnum(m_pos);
+        return S_OK;
+    }
+
+private:
+    std::atomic<LONG> m_ref{1};
+    ULONG m_pos = 0;
+};
+
+class CoherenceAudioPin;
+
+class CoherenceAudioFilter final : public IBaseFilter, public IAMFilterMiscFlags {
+public:
+    CoherenceAudioFilter();
+    ~CoherenceAudioFilter();
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override;
+    ULONG STDMETHODCALLTYPE AddRef() override;
+    ULONG STDMETHODCALLTYPE Release() override;
+
+    HRESULT STDMETHODCALLTYPE GetClassID(CLSID* pClassID) override {
+        if (!pClassID) return E_POINTER;
+        *pClassID = CLSID_CoherenceAudio;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Stop() override;
+    HRESULT STDMETHODCALLTYPE Pause() override;
+    HRESULT STDMETHODCALLTYPE Run(REFERENCE_TIME) override;
+    HRESULT STDMETHODCALLTYPE GetState(DWORD, FILTER_STATE* State) override {
+        if (!State) return E_POINTER;
+        *State = m_state.load();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetSyncSource(IReferenceClock* pClock) override {
+        std::lock_guard<std::mutex> guard(m_lock);
+        if (m_clock) m_clock->Release();
+        m_clock = pClock;
+        if (m_clock) m_clock->AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetSyncSource(IReferenceClock** pClock) override {
+        if (!pClock) return E_POINTER;
+        std::lock_guard<std::mutex> guard(m_lock);
+        *pClock = m_clock;
+        if (m_clock) m_clock->AddRef();
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE EnumPins(IEnumPins** ppEnum) override;
+    HRESULT STDMETHODCALLTYPE FindPin(LPCWSTR Id, IPin** ppPin) override;
+    HRESULT STDMETHODCALLTYPE QueryFilterInfo(FILTER_INFO* pInfo) override {
+        if (!pInfo) return E_POINTER;
+        std::lock_guard<std::mutex> guard(m_lock);
+        wcscpy_s(pInfo->achName, m_name);
+        pInfo->pGraph = m_graph;
+        if (m_graph) m_graph->AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE JoinFilterGraph(IFilterGraph* pGraph, LPCWSTR pName) override {
+        std::lock_guard<std::mutex> guard(m_lock);
+        m_graph = pGraph;
+        if (pName && pName[0]) wcscpy_s(m_name, pName);
+        else wcscpy_s(m_name, kAudioFilterName);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE QueryVendorInfo(LPWSTR* pVendorInfo) override {
+        if (!pVendorInfo) return E_POINTER;
+        *pVendorInfo = nullptr;
+        return E_NOTIMPL;
+    }
+
+    ULONG STDMETHODCALLTYPE GetMiscFlags() override { return AM_FILTER_MISC_FLAGS_IS_SOURCE; }
+    FILTER_STATE CurrentState() const { return m_state.load(); }
+
+private:
+    std::atomic<LONG> m_ref{1};
+    std::mutex m_lock;
+    std::atomic<FILTER_STATE> m_state{State_Stopped};
+    IFilterGraph* m_graph = nullptr;
+    IReferenceClock* m_clock = nullptr;
+    wchar_t m_name[128]{};
+    CoherenceAudioPin* m_pin = nullptr;
+};
+
+class CoherenceAudioPin final : public IPin, public IAMStreamConfig, public IKsPropertySet {
+public:
+    explicit CoherenceAudioPin(CoherenceAudioFilter* filter) : m_filter(filter) {
+        g_dllRefCount.fetch_add(1);
+        BuildAudioMediaType(&m_preferredMt);
+    }
+    ~CoherenceAudioPin() {
+        StopStreaming();
+        Disconnect();
+        DeleteMediaTypeAlloc(m_preferredMt);
+        g_dllRefCount.fetch_sub(1);
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IPin) *ppv = static_cast<IPin*>(this);
+        else if (riid == IID_IAMStreamConfig) *ppv = static_cast<IAMStreamConfig*>(this);
+        else if (riid == IID_IKsPropertySet) *ppv = static_cast<IKsPropertySet*>(this);
+        else { *ppv = nullptr; return E_NOINTERFACE; }
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(m_ref.fetch_add(1) + 1); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const LONG r = m_ref.fetch_sub(1) - 1;
+        if (r == 0) delete this;
+        return static_cast<ULONG>(r);
+    }
+
+    HRESULT STDMETHODCALLTYPE Connect(IPin* pReceivePin, const AM_MEDIA_TYPE* pmt) override {
+        if (!pReceivePin) return E_POINTER;
+        std::lock_guard<std::mutex> guard(m_lock);
+        if (m_connected) return VFW_E_ALREADY_CONNECTED;
+        const AM_MEDIA_TYPE* candidate = pmt ? pmt : m_preferredMt;
+        if (!IsValidAudioMediaType(candidate)) return VFW_E_TYPE_NOT_ACCEPTED;
+
+        HRESULT hr = pReceivePin->ReceiveConnection(static_cast<IPin*>(this), candidate);
+        if (FAILED(hr)) return hr;
+
+        IMemInputPin* inputPin = nullptr;
+        hr = pReceivePin->QueryInterface(IID_IMemInputPin, reinterpret_cast<void**>(&inputPin));
+        if (FAILED(hr) || !inputPin) {
+            pReceivePin->Disconnect();
+            return VFW_E_NO_TRANSPORT;
+        }
+
+        IMemAllocator* allocator = nullptr;
+        hr = inputPin->GetAllocator(&allocator);
+        if (FAILED(hr) || !allocator) {
+            hr = CoCreateInstance(CLSID_MemoryAllocator, nullptr, CLSCTX_INPROC_SERVER, IID_IMemAllocator, reinterpret_cast<void**>(&allocator));
+        }
+        if (FAILED(hr) || !allocator) {
+            inputPin->Release();
+            pReceivePin->Disconnect();
+            return VFW_E_NO_ALLOCATOR;
+        }
+
+        ALLOCATOR_PROPERTIES req{};
+        req.cBuffers = 4;
+        req.cbBuffer = static_cast<LONG>(kAudioFrameSamples * sizeof(int16_t) * 2);
+        req.cbAlign = 2;
+        ALLOCATOR_PROPERTIES actual{};
+        hr = allocator->SetProperties(&req, &actual);
+        if (SUCCEEDED(hr)) hr = inputPin->NotifyAllocator(allocator, FALSE);
+        if (FAILED(hr)) {
+            allocator->Release();
+            inputPin->Release();
+            pReceivePin->Disconnect();
+            return hr;
+        }
+
+        DeleteMediaTypeAlloc(m_connectedMt);
+        m_connectedMt = CloneMediaTypeAlloc(candidate);
+        m_connected = pReceivePin;
+        m_connected->AddRef();
+        m_inputPin = inputPin;
+        m_allocator = allocator;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE ReceiveConnection(IPin*, const AM_MEDIA_TYPE*) override { return E_UNEXPECTED; }
+
+    HRESULT STDMETHODCALLTYPE Disconnect() override {
+        std::lock_guard<std::mutex> guard(m_lock);
+        if (m_allocator) { m_allocator->Decommit(); m_allocator->Release(); m_allocator = nullptr; }
+        if (m_inputPin) { m_inputPin->Release(); m_inputPin = nullptr; }
+        if (m_connected) { m_connected->Release(); m_connected = nullptr; }
+        DeleteMediaTypeAlloc(m_connectedMt);
+        m_connectedMt = nullptr;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE ConnectedTo(IPin** pPin) override {
+        if (!pPin) return E_POINTER;
+        std::lock_guard<std::mutex> guard(m_lock);
+        if (!m_connected) { *pPin = nullptr; return VFW_E_NOT_CONNECTED; }
+        *pPin = m_connected;
+        (*pPin)->AddRef();
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE ConnectionMediaType(AM_MEDIA_TYPE* pmt) override {
+        if (!pmt) return E_POINTER;
+        std::lock_guard<std::mutex> guard(m_lock);
+        if (!m_connectedMt) { std::memset(pmt, 0, sizeof(AM_MEDIA_TYPE)); return VFW_E_NOT_CONNECTED; }
+        return CopyMediaTypeTo(pmt, m_connectedMt);
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryPinInfo(PIN_INFO* pInfo) override {
+        if (!pInfo) return E_POINTER;
+        pInfo->pFilter = static_cast<IBaseFilter*>(m_filter);
+        if (pInfo->pFilter) pInfo->pFilter->AddRef();
+        pInfo->dir = PINDIR_OUTPUT;
+        wcscpy_s(pInfo->achName, kAudioPinName);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryDirection(PIN_DIRECTION* pPinDir) override {
+        if (!pPinDir) return E_POINTER;
+        *pPinDir = PINDIR_OUTPUT;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryId(LPWSTR* Id) override {
+        if (!Id) return E_POINTER;
+        const size_t bytes = (std::wcslen(kAudioPinName) + 1) * sizeof(wchar_t);
+        *Id = static_cast<LPWSTR>(CoTaskMemAlloc(bytes));
+        if (!*Id) return E_OUTOFMEMORY;
+        std::memcpy(*Id, kAudioPinName, bytes);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryAccept(const AM_MEDIA_TYPE* pmt) override {
+        return IsValidAudioMediaType(pmt) ? S_OK : S_FALSE;
+    }
+
+    HRESULT STDMETHODCALLTYPE EnumMediaTypes(IEnumMediaTypes** ppEnum) override {
+        if (!ppEnum) return E_POINTER;
+        *ppEnum = new AudioMediaTypeEnum(0);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInternalConnections(IPin**, ULONG*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE EndOfStream() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE BeginFlush() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE EndFlush() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE NewSegment(REFERENCE_TIME, REFERENCE_TIME, double) override { return S_OK; }
+
+    HRESULT STDMETHODCALLTYPE SetFormat(AM_MEDIA_TYPE* pmt) override {
+        if (!IsValidAudioMediaType(pmt)) return VFW_E_INVALIDMEDIATYPE;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetFormat(AM_MEDIA_TYPE** ppmt) override {
+        if (!ppmt) return E_POINTER;
+        return BuildAudioMediaType(ppmt);
+    }
+
+    HRESULT STDMETHODCALLTYPE GetNumberOfCapabilities(int* piCount, int* piSize) override {
+        if (!piCount || !piSize) return E_POINTER;
+        *piCount = 1;
+        *piSize = sizeof(AUDIO_STREAM_CONFIG_CAPS);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetStreamCaps(int iIndex, AM_MEDIA_TYPE** ppmt, BYTE* pSCC) override {
+        if (iIndex < 0 || iIndex >= 1) return S_FALSE;
+        if (!ppmt || !pSCC) return E_POINTER;
+        HRESULT hr = BuildAudioMediaType(ppmt);
+        if (FAILED(hr)) return hr;
+        auto* scc = reinterpret_cast<AUDIO_STREAM_CONFIG_CAPS*>(pSCC);
+        std::memset(scc, 0, sizeof(AUDIO_STREAM_CONFIG_CAPS));
+        scc->guid = MEDIATYPE_Audio;
+        scc->MinimumChannels = 1;
+        scc->MaximumChannels = 1;
+        scc->ChannelsGranularity = 1;
+        scc->MinimumBitsPerSample = 16;
+        scc->MaximumBitsPerSample = 16;
+        scc->BitsPerSampleGranularity = 16;
+        scc->MinimumSampleFrequency = kAudioSampleRate;
+        scc->MaximumSampleFrequency = kAudioSampleRate;
+        scc->SampleFrequencyGranularity = 1;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Set(REFGUID, DWORD, LPVOID, DWORD, LPVOID, DWORD) override {
+        return E_PROP_SET_UNSUPPORTED;
+    }
+
+    HRESULT STDMETHODCALLTYPE Get(REFGUID guidPropSet, DWORD dwPropID, LPVOID, DWORD, LPVOID pPropData, DWORD cbPropData, DWORD* pcbReturned) override {
+        if (guidPropSet != AMPROPSETID_Pin) return E_PROP_SET_UNSUPPORTED;
+        if (dwPropID != AMPROPERTY_PIN_CATEGORY) return E_PROP_ID_UNSUPPORTED;
+        if (pcbReturned) *pcbReturned = sizeof(GUID);
+        if (!pPropData) return S_OK;
+        if (cbPropData < sizeof(GUID)) return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+        *reinterpret_cast<GUID*>(pPropData) = PIN_CATEGORY_CAPTURE;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE QuerySupported(REFGUID guidPropSet, DWORD dwPropID, DWORD* pTypeSupport) override {
+        if (guidPropSet != AMPROPSETID_Pin) return E_PROP_SET_UNSUPPORTED;
+        if (dwPropID != AMPROPERTY_PIN_CATEGORY) return E_PROP_ID_UNSUPPORTED;
+        if (pTypeSupport) *pTypeSupport = KSPROPERTY_SUPPORT_GET;
+        return S_OK;
+    }
+
+    void StartStreaming() {
+        if (m_streaming.exchange(true)) return;
+        if (m_allocator) m_allocator->Commit();
+        m_worker = std::thread([this]() { PushWorker(); });
+    }
+
+    void StopStreaming() {
+        if (!m_streaming.exchange(false)) return;
+        if (m_allocator) m_allocator->Decommit();
+        if (m_worker.joinable()) m_worker.join();
+    }
+
+private:
+    void PushWorker() {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        AudioShmReader reader;
+        int16_t frame[kAudioFrameSamples]{};
+        const auto interval = std::chrono::milliseconds(20);
+        auto nextTick = std::chrono::steady_clock::now();
+        uint64_t pktIdx = 0;
+
+        while (m_streaming.load()) {
+            if (m_filter && m_filter->CurrentState() == State_Running && m_allocator && m_inputPin) {
+                IMediaSample* sample = nullptr;
+                if (FAILED(m_allocator->GetBuffer(&sample, nullptr, nullptr, 0)) || !sample) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    continue;
+                }
+                BYTE* outPtr = nullptr;
+                const LONG cap = sample->GetSize();
+                const LONG bytes = static_cast<LONG>(kAudioFrameSamples * sizeof(int16_t));
+                if (SUCCEEDED(sample->GetPointer(&outPtr)) && outPtr && cap >= bytes) {
+                    reader.ReadFrame(frame, kAudioFrameSamples);
+                    std::memcpy(outPtr, frame, bytes);
+                    sample->SetActualDataLength(bytes);
+                    REFERENCE_TIME tStart = static_cast<REFERENCE_TIME>(pktIdx) * 200000LL;
+                    REFERENCE_TIME tEnd = tStart + 200000LL;
+                    sample->SetTime(&tStart, &tEnd);
+                    sample->SetSyncPoint(TRUE);
+                    if (FAILED(m_inputPin->Receive(sample))) {
+                        sample->Release();
+                        break;
+                    }
+                }
+                sample->Release();
+                ++pktIdx;
+            }
+            nextTick += interval;
+            const auto now = std::chrono::steady_clock::now();
+            if (now < nextTick) std::this_thread::sleep_until(nextTick);
+            else nextTick = now;
+        }
+        CoUninitialize();
+    }
+
+    std::atomic<LONG> m_ref{1};
+    CoherenceAudioFilter* m_filter = nullptr;
+    std::mutex m_lock;
+    IPin* m_connected = nullptr;
+    IMemInputPin* m_inputPin = nullptr;
+    IMemAllocator* m_allocator = nullptr;
+    AM_MEDIA_TYPE* m_preferredMt = nullptr;
+    AM_MEDIA_TYPE* m_connectedMt = nullptr;
+    std::atomic<bool> m_streaming{false};
+    std::thread m_worker;
+    DemandTracker m_demand;
+};
+
+CoherenceAudioFilter::CoherenceAudioFilter() {
+    g_dllRefCount.fetch_add(1);
+    wcscpy_s(m_name, kAudioFilterName);
+    m_pin = new CoherenceAudioPin(this);
+}
+
+CoherenceAudioFilter::~CoherenceAudioFilter() {
+    if (m_clock) { m_clock->Release(); m_clock = nullptr; }
+    if (m_pin) { m_pin->Release(); m_pin = nullptr; }
+    g_dllRefCount.fetch_sub(1);
+}
+
+HRESULT STDMETHODCALLTYPE CoherenceAudioFilter::QueryInterface(REFIID riid, void** ppv) {
+    if (!ppv) return E_POINTER;
+    if (riid == IID_IUnknown || riid == IID_IBaseFilter || riid == IID_IMediaFilter || riid == IID_IPersist) {
+        *ppv = static_cast<IBaseFilter*>(this);
+        AddRef();
+        return S_OK;
+    }
+    if (riid == IID_IAMFilterMiscFlags) {
+        *ppv = static_cast<IAMFilterMiscFlags*>(this);
+        AddRef();
+        return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+}
+
+ULONG STDMETHODCALLTYPE CoherenceAudioFilter::AddRef() { return static_cast<ULONG>(m_ref.fetch_add(1) + 1); }
+ULONG STDMETHODCALLTYPE CoherenceAudioFilter::Release() {
+    const LONG r = m_ref.fetch_sub(1) - 1;
+    if (r == 0) delete this;
+    return static_cast<ULONG>(r);
+}
+
+HRESULT STDMETHODCALLTYPE CoherenceAudioFilter::Stop() {
+    m_state.store(State_Stopped);
+    if (m_pin) m_pin->StopStreaming();
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE CoherenceAudioFilter::Pause() {
+    m_state.store(State_Paused);
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE CoherenceAudioFilter::Run(REFERENCE_TIME) {
+    m_state.store(State_Running);
+    if (m_pin) m_pin->StartStreaming();
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE CoherenceAudioFilter::EnumPins(IEnumPins** ppEnum) {
+    if (!ppEnum) return E_POINTER;
+    *ppEnum = new EnumPinsImpl(static_cast<IPin*>(m_pin), 0);
+    return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE CoherenceAudioFilter::FindPin(LPCWSTR Id, IPin** ppPin) {
+    if (!ppPin) return E_POINTER;
+    if (Id && std::wcscmp(Id, kAudioPinName) == 0 && m_pin) {
+        *ppPin = static_cast<IPin*>(m_pin);
+        (*ppPin)->AddRef();
+        return S_OK;
+    }
+    *ppPin = nullptr;
+    return VFW_E_NOT_FOUND;
+}
+
 // ---------------- Class Factory & Registry ----------------
 
 class ClassFactoryImpl final : public IClassFactory {
 public:
-    ClassFactoryImpl() { g_dllRefCount.fetch_add(1); }
+    explicit ClassFactoryImpl(bool isAudio) : m_isAudio(isAudio) { g_dllRefCount.fetch_add(1); }
     ~ClassFactoryImpl() { g_dllRefCount.fetch_sub(1); }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
@@ -1522,6 +2256,12 @@ public:
     HRESULT STDMETHODCALLTYPE CreateInstance(IUnknown* pUnkOuter, REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
         if (pUnkOuter) return CLASS_E_NOAGGREGATION;
+        if (m_isAudio) {
+            auto* filter = new CoherenceAudioFilter();
+            const HRESULT hr = filter->QueryInterface(riid, ppv);
+            filter->Release();
+            return hr;
+        }
         auto* filter = new CoherenceVcamFilter();
         const HRESULT hr = filter->QueryInterface(riid, ppv);
         filter->Release();
@@ -1535,6 +2275,7 @@ public:
 
 private:
     std::atomic<LONG> m_ref{1};
+    bool m_isAudio = false;
 };
 
 HRESULT WriteRegStr(HKEY root, const wchar_t* subkey, const wchar_t* valueName, const wchar_t* data) {
@@ -1563,8 +2304,10 @@ extern "C" HRESULT STDAPICALLTYPE DllCanUnloadNow() {
 
 extern "C" HRESULT STDAPICALLTYPE DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) {
     if (!ppv) return E_POINTER;
-    if (rclsid != CLSID_CoherenceVcam) return CLASS_E_CLASSNOTAVAILABLE;
-    auto* factory = new ClassFactoryImpl();
+    if (rclsid != CLSID_CoherenceVcam && rclsid != CLSID_CoherenceAudio) {
+        return CLASS_E_CLASSNOTAVAILABLE;
+    }
+    auto* factory = new ClassFactoryImpl(rclsid == CLSID_CoherenceAudio);
     const HRESULT hr = factory->QueryInterface(riid, ppv);
     factory->Release();
     return hr;
@@ -1576,21 +2319,23 @@ extern "C" HRESULT STDAPICALLTYPE DllRegisterServer() {
         return HRESULT_FROM_WIN32(GetLastError());
     }
 
-    wchar_t clsidStr[64]{};
-    if (StringFromGUID2(CLSID_CoherenceVcam, clsidStr, 64) == 0) {
-        return E_FAIL;
-    }
+    auto writeInproc = [&](const GUID& clsid, const wchar_t* friendlyName) -> HRESULT {
+        wchar_t clsidStr[64]{};
+        if (StringFromGUID2(clsid, clsidStr, 64) == 0) return E_FAIL;
+        wchar_t keyPath[256]{};
+        swprintf_s(keyPath, L"Software\\Classes\\CLSID\\%s", clsidStr);
+        HRESULT hr = WriteRegStr(HKEY_LOCAL_MACHINE, keyPath, nullptr, friendlyName);
+        if (FAILED(hr)) return hr;
+        wchar_t inprocPath[256]{};
+        swprintf_s(inprocPath, L"Software\\Classes\\CLSID\\%s\\InprocServer32", clsidStr);
+        hr = WriteRegStr(HKEY_LOCAL_MACHINE, inprocPath, nullptr, dllPath);
+        if (FAILED(hr)) return hr;
+        return WriteRegStr(HKEY_LOCAL_MACHINE, inprocPath, L"ThreadingModel", L"Both");
+    };
 
-    wchar_t keyPath[256]{};
-    swprintf_s(keyPath, L"Software\\Classes\\CLSID\\%s", clsidStr);
-    HRESULT hr = WriteRegStr(HKEY_LOCAL_MACHINE, keyPath, nullptr, kFilterName);
+    HRESULT hr = writeInproc(CLSID_CoherenceVcam, kFilterName);
     if (FAILED(hr)) return hr;
-
-    wchar_t inprocPath[256]{};
-    swprintf_s(inprocPath, L"Software\\Classes\\CLSID\\%s\\InprocServer32", clsidStr);
-    hr = WriteRegStr(HKEY_LOCAL_MACHINE, inprocPath, nullptr, dllPath);
-    if (FAILED(hr)) return hr;
-    hr = WriteRegStr(HKEY_LOCAL_MACHINE, inprocPath, L"ThreadingModel", L"Both");
+    hr = writeInproc(CLSID_CoherenceAudio, kAudioFilterName);
     if (FAILED(hr)) return hr;
 
     const HRESULT coHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -1623,6 +2368,34 @@ extern "C" HRESULT STDAPICALLTYPE DllRegisterServer() {
             kFilterName,
             &rf2
         );
+
+        const REGPINTYPES audioPinTypes[] = {
+            {&MEDIATYPE_Audio, &MEDIASUBTYPE_PCM},
+        };
+        REGFILTERPINS2 audioPinReg{};
+        audioPinReg.dwFlags = REG_PINFLAG_B_OUTPUT;
+        audioPinReg.cInstances = 1;
+        audioPinReg.nMediaTypes = 1;
+        audioPinReg.lpMediaType = audioPinTypes;
+        audioPinReg.clsPinCategory = &PIN_CATEGORY_CAPTURE;
+
+        REGFILTER2 audioRf2{};
+        audioRf2.dwVersion = 2;
+        audioRf2.dwMerit = MERIT_DO_NOT_USE;
+        audioRf2.cPins2 = 1;
+        audioRf2.rgPins2 = &audioPinReg;
+
+        const HRESULT hrAudio = mapper->RegisterFilter(
+            CLSID_CoherenceAudio,
+            kAudioFilterName,
+            nullptr,
+            &CLSID_AudioInputDeviceCategory,
+            kAudioFilterName,
+            &audioRf2
+        );
+        if (SUCCEEDED(hr) && FAILED(hrAudio)) {
+            hr = hrAudio;
+        }
         mapper->Release();
     }
     if (SUCCEEDED(coHr)) {
@@ -1637,17 +2410,20 @@ extern "C" HRESULT STDAPICALLTYPE DllUnregisterServer() {
     HRESULT hr = CoCreateInstance(CLSID_FilterMapper2, nullptr, CLSCTX_INPROC_SERVER, IID_IFilterMapper2, reinterpret_cast<void**>(&mapper));
     if (SUCCEEDED(hr) && mapper) {
         mapper->UnregisterFilter(&CLSID_VideoInputDeviceCategory, kFilterName, CLSID_CoherenceVcam);
+        mapper->UnregisterFilter(&CLSID_AudioInputDeviceCategory, kAudioFilterName, CLSID_CoherenceAudio);
         mapper->Release();
     }
     if (SUCCEEDED(coHr)) {
         CoUninitialize();
     }
 
-    wchar_t clsidStr[64]{};
-    if (StringFromGUID2(CLSID_CoherenceVcam, clsidStr, 64) > 0) {
-        wchar_t keyPath[256]{};
-        swprintf_s(keyPath, L"Software\\Classes\\CLSID\\%s", clsidStr);
-        RegDeleteTreeW(HKEY_LOCAL_MACHINE, keyPath);
+    for (const GUID& clsid : {CLSID_CoherenceVcam, CLSID_CoherenceAudio}) {
+        wchar_t clsidStr[64]{};
+        if (StringFromGUID2(clsid, clsidStr, 64) > 0) {
+            wchar_t keyPath[256]{};
+            swprintf_s(keyPath, L"Software\\Classes\\CLSID\\%s", clsidStr);
+            RegDeleteTreeW(HKEY_LOCAL_MACHINE, keyPath);
+        }
     }
     return S_OK;
 }

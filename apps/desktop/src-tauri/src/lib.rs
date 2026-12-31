@@ -1,12 +1,17 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use coherence_core::adb::{list_usb_devices as adb_list_devices, remove_adb_forward, setup_adb_forward, AdbDevice};
 use coherence_core::discovery::{discover_wifi_devices as core_discover_wifi, DiscoveredDevice};
-use coherence_core::session::{connect_stream, SessionHandle};
+use coherence_core::pairing::{start_pairing_session, PairingHandle, PairingSessionInfo};
+use coherence_core::session::{connect_stream_with_options, SessionHandle, SessionOptions};
 use coherence_core::vcam::VcamSink;
-use coherence_core::{ConnectionStatus, DecodedFrame, StreamStats, TransportMode, VideoSink};
+use coherence_core::{
+    list_audio_outputs, supports_hevc_decode as core_supports_hevc_decode, AudioOutputDevice,
+    AudioRouter, AudioSink, ConnectionStatus, DecodedFrame, DecoderPreference, FramingMode,
+    QualityPolicy, QualityTarget, StreamStats, TransportMode, VideoAdjustments, VideoSink,
+};
 use coherence_protocol::{ControlCommand, DEFAULT_PORT};
 use serde::Serialize;
 
@@ -64,9 +69,15 @@ struct AppState {
     latest_frame: Arc<Mutex<LatestPreviewSlot>>,
     vcam_mirror: Arc<AtomicBool>,
     vcam: Arc<VcamSink>,
+    audio: Arc<AudioRouter>,
+    adjustments: Arc<RwLock<VideoAdjustments>>,
+    quality_policy: Arc<RwLock<QualityPolicy>>,
+    on_demand: Arc<AtomicBool>,
     preview_enabled: Arc<AtomicBool>,
     window_visible: Arc<AtomicBool>,
     last_preset: Mutex<LastStreamPreset>,
+    decoder_pref: Mutex<DecoderPreference>,
+    pairing: tokio::sync::Mutex<Option<PairingHandle>>,
     tray_controls: Mutex<Option<TrayControls>>,
 }
 
@@ -74,14 +85,21 @@ impl Default for AppState {
     fn default() -> Self {
         let vcam_mirror = Arc::new(AtomicBool::new(false));
         let vcam = Arc::new(VcamSink::new(Arc::clone(&vcam_mirror)));
+        let audio = Arc::new(AudioRouter::new());
         Self {
             session: tokio::sync::Mutex::new(None),
             latest_frame: Arc::new(Mutex::new(LatestPreviewSlot::default())),
             vcam_mirror,
             vcam,
+            audio,
+            adjustments: Arc::new(RwLock::new(VideoAdjustments::default())),
+            quality_policy: Arc::new(RwLock::new(QualityPolicy::default())),
+            on_demand: Arc::new(AtomicBool::new(false)),
             preview_enabled: Arc::new(AtomicBool::new(true)),
             window_visible: Arc::new(AtomicBool::new(true)),
             last_preset: Mutex::new(LastStreamPreset::default()),
+            decoder_pref: Mutex::new(DecoderPreference::Auto),
+            pairing: tokio::sync::Mutex::new(None),
             tray_controls: Mutex::new(None),
         }
     }
@@ -133,15 +151,21 @@ fn update_tray_ui(app: &AppHandle, status: &ConnectionStatus, stats: &StreamStat
         let tooltip = match status {
             ConnectionStatus::Connected if stats.streaming => {
                 format!(
-                    "Coherence — {} · {}×{} · Live",
+                    "Coherence: {} · {}×{} · Live",
                     device, stats.width, stats.height
                 )
             }
-            ConnectionStatus::Connected => format!("Coherence — {} · Connected", device),
-            ConnectionStatus::Reconnecting => format!("Coherence — {} · Reconnecting…", device),
-            _ => "Coherence — Background Camera".to_string(),
+            ConnectionStatus::Connected => format!("Coherence: {} · Connected", device),
+            ConnectionStatus::Reconnecting => format!("Coherence: {} · Reconnecting…", device),
+            _ => "Coherence: Background Camera".to_string(),
         };
         let _ = tray.set_tooltip(Some(&tooltip));
+    }
+}
+
+async fn stop_pairing_listener(state: &AppState) {
+    if let Some(handle) = state.pairing.lock().await.take() {
+        handle.stop();
     }
 }
 
@@ -155,6 +179,7 @@ async fn stop_active_session(state: &AppState) {
     }
     state.vcam_mirror.store(false, Ordering::Relaxed);
     state.vcam.on_disconnected();
+    state.audio.on_disconnected();
     if let Ok(mut slot) = state.latest_frame.lock() {
         slot.seq = slot.seq.wrapping_add(1);
         slot.frame = None;
@@ -207,6 +232,7 @@ async fn connect_usb(
     state: State<'_, AppState>,
     serial: Option<String>,
 ) -> Result<(), String> {
+    stop_pairing_listener(&state).await;
     stop_active_session(&state).await;
 
     let local_port = DEFAULT_PORT;
@@ -220,12 +246,31 @@ async fn connect_usb(
     let vcam_sink: Arc<dyn VideoSink> = Arc::clone(&state.vcam) as Arc<dyn VideoSink>;
     let sinks = vec![preview_sink, vcam_sink];
 
+    let options = SessionOptions {
+        decoder_pref: state
+            .decoder_pref
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(DecoderPreference::Auto),
+        audio_sink: Some(Arc::clone(&state.audio) as Arc<dyn AudioSink>),
+        adjustments: Some(Arc::clone(&state.adjustments)),
+        quality_policy: Some(Arc::clone(&state.quality_policy)),
+        vcam_sink: Some(Arc::clone(&state.vcam)),
+    };
     let addr = format!("127.0.0.1:{local_port}");
-    let connect_res = match connect_stream(addr.clone(), TransportMode::Usb, None, sinks.clone()).await {
+    let connect_res = match connect_stream_with_options(
+        addr.clone(),
+        TransportMode::Usb,
+        None,
+        sinks.clone(),
+        options.clone(),
+    )
+    .await
+    {
         Ok(handle) => Ok(handle),
         Err(_) => {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            connect_stream(addr, TransportMode::Usb, None, sinks).await
+            connect_stream_with_options(addr, TransportMode::Usb, None, sinks, options).await
         }
     };
     match connect_res {
@@ -252,6 +297,7 @@ async fn connect_wifi(
     address: String,
     token: Option<String>,
 ) -> Result<(), String> {
+    stop_pairing_listener(&state).await;
     stop_active_session(&state).await;
 
     let trimmed = address.trim();
@@ -273,9 +319,26 @@ async fn connect_wifi(
     });
     let vcam_sink: Arc<dyn VideoSink> = Arc::clone(&state.vcam) as Arc<dyn VideoSink>;
 
-    let handle = connect_stream(addr, TransportMode::Wifi, clean_token, vec![preview_sink, vcam_sink])
-        .await
-        .map_err(|e| e.to_string())?;
+    let options = SessionOptions {
+        decoder_pref: state
+            .decoder_pref
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(DecoderPreference::Auto),
+        audio_sink: Some(Arc::clone(&state.audio) as Arc<dyn AudioSink>),
+        adjustments: Some(Arc::clone(&state.adjustments)),
+        quality_policy: Some(Arc::clone(&state.quality_policy)),
+        vcam_sink: Some(Arc::clone(&state.vcam)),
+    };
+    let handle = connect_stream_with_options(
+        addr,
+        TransportMode::Wifi,
+        clean_token,
+        vec![preview_sink, vcam_sink],
+        options,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
     spawn_state_emitter(app, &handle, Arc::clone(&state.vcam_mirror));
     let mut guard = state.session.lock().await;
@@ -328,6 +391,14 @@ async fn send_control(state: State<'_, AppState>, cmd: ControlCommand) -> Result
                     bitrate_bps: *bitrate_bps,
                 };
             }
+            if let Ok(mut pol) = state.quality_policy.write() {
+                pol.target = QualityTarget {
+                    width: *width,
+                    height: *height,
+                    fps: *fps,
+                    bitrate_bps: *bitrate_bps,
+                };
+            }
         }
         _ => {}
     }
@@ -355,10 +426,130 @@ async fn install_vcam() -> Result<VcamStatus, String> {
 }
 
 #[tauri::command]
+async fn install_vcam_mode(mode: String) -> Result<VcamStatus, String> {
+    tokio::task::spawn_blocking(move || vcam_admin::install_with_mode(Some(&mode)))
+        .await
+        .map_err(|e| format!("Virtual camera mode switch failed: {e}"))?
+}
+
+#[tauri::command]
+async fn install_vb_cable() -> Result<Vec<AudioOutputDevice>, String> {
+    tokio::task::spawn_blocking(vcam_admin::install_vb_cable)
+        .await
+        .map_err(|e| format!("VB-CABLE setup task failed: {e}"))??;
+    Ok(list_audio_outputs())
+}
+
+#[tauri::command]
+fn set_video_adjustments(state: State<'_, AppState>, adjustments: VideoAdjustments) -> Result<(), String> {
+    state
+        .vcam
+        .set_framing_fill(adjustments.framing_mode == FramingMode::Fill);
+    if let Ok(mut guard) = state.adjustments.write() {
+        *guard = adjustments;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_quality_policy(state: State<'_, AppState>, policy: QualityPolicy) -> Result<(), String> {
+    if let Ok(mut guard) = state.quality_policy.write() {
+        *guard = policy;
+    }
+    if let Ok(mut preset) = state.last_preset.lock() {
+        *preset = LastStreamPreset {
+            width: policy.target.width,
+            height: policy.target.height,
+            fps: policy.target.fps,
+            bitrate_bps: policy.target.bitrate_bps,
+        };
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_on_demand(state: State<'_, AppState>, enabled: bool) {
+    state.on_demand.store(enabled, Ordering::Relaxed);
+}
+
+#[tauri::command]
+fn get_vcam_consumer_count(state: State<'_, AppState>) -> u32 {
+    state.vcam.consumer_count()
+}
+
+#[tauri::command]
+fn supports_hevc_decode() -> bool {
+    core_supports_hevc_decode()
+}
+
+#[tauri::command]
 async fn uninstall_vcam() -> Result<VcamStatus, String> {
     tokio::task::spawn_blocking(vcam_admin::uninstall)
         .await
         .map_err(|e| format!("Virtual camera task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn start_pairing_qr(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PairingSessionInfo, String> {
+    stop_pairing_listener(&state).await;
+    let (info, handle, mut rx) = start_pairing_session()
+        .await
+        .map_err(|e| e.to_string())?;
+    {
+        let mut guard = state.pairing.lock().await;
+        *guard = Some(handle);
+    }
+
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Some(req) = rx.recv().await {
+            let state = app_handle.state::<AppState>();
+            stop_pairing_listener(&state).await;
+            let _ = app_handle.emit("coherence://pair-request", req);
+        }
+    });
+
+    Ok(info)
+}
+
+#[tauri::command]
+async fn stop_pairing_qr(state: State<'_, AppState>) -> Result<(), String> {
+    stop_pairing_listener(&state).await;
+    Ok(())
+}
+
+#[tauri::command]
+fn set_decoder_preference(state: State<'_, AppState>, preference: DecoderPreference) -> Result<(), String> {
+    if let Ok(mut pref) = state.decoder_pref.lock() {
+        *pref = preference;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn list_audio_output_devices() -> Vec<AudioOutputDevice> {
+    list_audio_outputs()
+}
+
+#[tauri::command]
+fn set_audio_output(state: State<'_, AppState>, target: Option<String>) -> Result<(), String> {
+    state.audio.set_output_target(target);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_audio_gain(state: State<'_, AppState>, gain: f32) -> Result<(), String> {
+    state.audio.set_gain(gain);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_audio_muted(state: State<'_, AppState>, muted: bool) -> Result<(), String> {
+    state.audio.set_muted(muted);
+    Ok(())
 }
 
 #[tauri::command]
@@ -446,7 +637,7 @@ pub fn run() {
             }
 
             let mut tray_builder = TrayIconBuilder::with_id("coherence-tray")
-                .tooltip("Coherence — Background Camera")
+                .tooltip("Coherence: Background Camera")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
@@ -532,6 +723,57 @@ pub fn run() {
                 tray_builder = tray_builder.icon(icon);
             }
             tray_builder.build(app)?;
+
+            vcam_admin::ensure_mf_session_started();
+
+            let demand_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut zero_ticks = 0u32;
+                let mut last_consumers = 0u32;
+                loop {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let state = demand_app.state::<AppState>();
+                    let consumers = state.vcam.consumer_count();
+                    if consumers != last_consumers {
+                        last_consumers = consumers;
+                        let _ = demand_app.emit("coherence://vcam-consumers", consumers);
+                    }
+                    if !state.on_demand.load(Ordering::Relaxed) {
+                        zero_ticks = 0;
+                        continue;
+                    }
+                    let preset = state.last_preset.lock().map(|g| *g).unwrap_or_default();
+                    let guard = state.session.lock().await;
+                    if let Some(active) = guard.as_ref() {
+                        let streaming = active.handle.stats_rx.borrow().streaming;
+                        if consumers > 0 {
+                            zero_ticks = 0;
+                            if !streaming {
+                                let _ = active
+                                    .handle
+                                    .send_command(ControlCommand::StartStream {
+                                        width: preset.width,
+                                        height: preset.height,
+                                        fps: preset.fps,
+                                        bitrate_bps: preset.bitrate_bps,
+                                    })
+                                    .await;
+                            }
+                        } else if streaming {
+                            zero_ticks += 1;
+                            if zero_ticks >= 5 {
+                                zero_ticks = 0;
+                                let _ = active.handle.send_command(ControlCommand::StopStream).await;
+                            }
+                        } else {
+                            zero_ticks = 0;
+                        }
+                    } else {
+                        zero_ticks = 0;
+                    }
+                }
+            });
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -547,19 +789,34 @@ pub fn run() {
             discover_wifi_devices,
             connect_usb,
             connect_wifi,
+            start_pairing_qr,
+            stop_pairing_qr,
             disconnect,
             send_control,
+            set_decoder_preference,
+            list_audio_output_devices,
+            set_audio_output,
+            set_audio_gain,
+            set_audio_muted,
             set_preview_enabled,
             pull_preview_frame,
             get_vcam_status,
             install_vcam,
+            install_vcam_mode,
+            install_vb_cable,
             uninstall_vcam,
+            set_video_adjustments,
+            set_quality_policy,
+            set_on_demand,
+            get_vcam_consumer_count,
+            supports_hevc_decode,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
+            vcam_admin::stop_mf_session();
             let state = app_handle.state::<AppState>();
             tauri::async_runtime::block_on(stop_active_session(&state));
         }

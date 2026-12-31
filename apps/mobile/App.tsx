@@ -11,6 +11,7 @@ import {
   ScrollView,
   StatusBar as RNStatusBar,
   StyleSheet,
+  Switch,
   Text,
   View,
 } from "react-native";
@@ -24,6 +25,7 @@ import {
 } from "@coherence/theme";
 import {
   CoherencePreviewView,
+  CoherenceQrScannerView,
   CoherenceStream,
   type StreamStatus,
 } from "./modules/coherence-stream/src";
@@ -46,34 +48,58 @@ const VIDEO_PRESETS: ReadonlyArray<{
   config: VideoConfigState;
 }> = [
   {
+    id: "saver",
+    label: "480p Saver",
+    subtitle: "30 fps · 1.5 Mbps · Lowest Wi-Fi load & battery",
+    config: { width: 848, height: 480, fps: 30, bitrate: 1_500_000 },
+  },
+  {
     id: "smooth",
-    label: "720p Smooth",
-    subtitle: "1280×720 · 30 fps · 2.5 Mbps",
+    label: "720p Fast",
+    subtitle: "30 fps · 2.5 Mbps · Lowest lag on weak Wi-Fi",
     config: { width: 1280, height: 720, fps: 30, bitrate: 2_500_000 },
   },
   {
     id: "balanced",
-    label: "720p Sharp",
-    subtitle: "1280×720 · 30 fps · 4.0 Mbps",
+    label: "720p Balanced",
+    subtitle: "30 fps · 4 Mbps · Everyday video calls",
     config: { width: 1280, height: 720, fps: 30, bitrate: 4_000_000 },
   },
   {
     id: "smooth60",
-    label: "720p 60fps",
-    subtitle: "1280×720 · 60 fps · 4.5 Mbps",
+    label: "720p 60 fps",
+    subtitle: "60 fps · 4.5 Mbps · Extra-smooth motion",
     config: { width: 1280, height: 720, fps: 60, bitrate: 4_500_000 },
   },
   {
     id: "hd",
     label: "1080p HD",
-    subtitle: "1920×1080 · 30 fps · 6.0 Mbps",
+    subtitle: "30 fps · 6 Mbps · Crisp Full HD for meetings",
     config: { width: 1920, height: 1080, fps: 30, bitrate: 6_000_000 },
   },
   {
     id: "hd_sharp",
-    label: "1080p Sharp",
-    subtitle: "1920×1080 · 30 fps · 8.5 Mbps",
+    label: "1080p Max",
+    subtitle: "30 fps · 8.5 Mbps · Best 1080p detail (USB / 5 GHz)",
     config: { width: 1920, height: 1080, fps: 30, bitrate: 8_500_000 },
+  },
+  {
+    id: "hd60",
+    label: "1080p 60 fps",
+    subtitle: "60 fps · 11 Mbps · Fluid Full HD (USB / 5 GHz)",
+    config: { width: 1920, height: 1080, fps: 60, bitrate: 11_000_000 },
+  },
+  {
+    id: "qhd",
+    label: "1440p QHD",
+    subtitle: "30 fps · 14 Mbps · Ultra-sharp OBS crop headroom",
+    config: { width: 2560, height: 1440, fps: 30, bitrate: 14_000_000 },
+  },
+  {
+    id: "uhd",
+    label: "4K UHD",
+    subtitle: "30 fps · 20 Mbps · Max detail over USB / HEVC",
+    config: { width: 3840, height: 2160, fps: 30, bitrate: 20_000_000 },
   },
 ];
 
@@ -189,6 +215,15 @@ export default function App() {
     };
   });
   const [mirror, setMirror] = useState(() => CoherenceStream?.getStatus()?.mirror ?? false);
+  const [audioEnabled, setAudioEnabled] = useState(
+    () => CoherenceStream?.getStatus()?.audioEnabled ?? false
+  );
+  const [audioSource, setAudioSource] = useState<"camcorder" | "mic" | "voice_communication">(
+    () => CoherenceStream?.getStatus()?.audioSource ?? "camcorder"
+  );
+  const [videoCodec, setVideoCodec] = useState<"h264" | "hevc">(
+    () => CoherenceStream?.getStatus()?.codec ?? "h264"
+  );
   const [rotationOffset, setRotationOffset] = useState(
     () => CoherenceStream?.getStatus()?.rotationOffset ?? 0
   );
@@ -202,6 +237,8 @@ export default function App() {
   const [exposureEv, setExposureEv] = useState(() => CoherenceStream?.getStatus()?.exposureEv ?? 0);
   const [authPin, setAuthPin] = useState<string | null>(() => CoherenceStream?.getStatus()?.authPin ?? null);
   const [permissionError, setPermissionError] = useState<string | null>(null);
+  const [qrScannerOpen, setQrScannerOpen] = useState(false);
+  const [qrPairingBusy, setQrPairingBusy] = useState(false);
 
   const lastTapRef = useRef(0);
   const shutterScale = useRef(new Animated.Value(1)).current;
@@ -223,6 +260,15 @@ export default function App() {
     setStatus(next);
     if (typeof next.mirror === "boolean") {
       setMirror(next.mirror);
+    }
+    if (typeof next.audioEnabled === "boolean") {
+      setAudioEnabled(next.audioEnabled);
+    }
+    if (next.audioSource) {
+      setAudioSource(next.audioSource);
+    }
+    if (next.codec) {
+      setVideoCodec(next.codec);
     }
     if (typeof next.rotationOffset === "number") {
       setRotationOffset(next.rotationOffset);
@@ -250,6 +296,9 @@ export default function App() {
     if (next.state !== "streaming") {
       setTorchOn(false);
       setDimmed(false);
+    }
+    if (next.state === "connected" || next.state === "streaming") {
+      setQrScannerOpen(false);
     }
   }, []);
 
@@ -280,6 +329,21 @@ export default function App() {
       "onPermissionRequired",
       async (req) => {
         setPermissionError(null);
+        if (req.kind === "audio") {
+          if (Platform.OS === "android") {
+            const granted = await PermissionsAndroid.request(
+              PermissionsAndroid.PERMISSIONS.RECORD_AUDIO
+            );
+            if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
+              setAudioEnabled(false);
+              setPermissionError("Microphone permission is required for phone audio.");
+              return;
+            }
+          }
+          setAudioEnabled(true);
+          await stream.setAudioEnabled(true);
+          return;
+        }
         if (Platform.OS === "android") {
           const granted = await PermissionsAndroid.request(
             PermissionsAndroid.PERMISSIONS.CAMERA
@@ -323,6 +387,15 @@ export default function App() {
     };
   }, [applyNativeStatus, refreshInsets]);
 
+  const isResolutionSupported = useCallback(
+    (w: number, h: number, fps: number) => {
+      const list = status.supportedResolutions;
+      if (!list || list.length === 0) return h <= 1080;
+      return list.some((opt) => opt.width === w && opt.height === h && opt.fps >= fps);
+    },
+    [status.supportedResolutions]
+  );
+
   const tabSegmentWidth = tabTrackWidth > 6 ? (tabTrackWidth - 6) / 2 : 0;
 
   useEffect(() => {
@@ -349,6 +422,7 @@ export default function App() {
 
   const isStreaming = status.state === "streaming";
   const isConnected = status.state === "connected" || Boolean(status.clientIp);
+  const backgroundActive = status.state !== "idle";
   const canStartOrStop = Boolean(CoherenceStream) && (isConnected || isStreaming);
   const bitrateMbps = (videoConfig.bitrate / 1_000_000).toFixed(1);
 
@@ -413,6 +487,60 @@ export default function App() {
     await CoherenceStream.disconnectClient();
   }
 
+  async function handleToggleBackgroundService(enabled: boolean) {
+    if (!CoherenceStream) return;
+    setPermissionError(null);
+    if (enabled) {
+      await CoherenceStream.startListening(47470);
+    } else {
+      setTorchOn(false);
+      setDimmed(false);
+      setQrScannerOpen(false);
+      await CoherenceStream.stopListening();
+    }
+  }
+
+  async function handleQuitApp() {
+    if (!CoherenceStream) return;
+    setTorchOn(false);
+    setDimmed(false);
+    setQrScannerOpen(false);
+    await CoherenceStream.shutdownApp();
+  }
+
+  async function handleOpenQrScanner() {
+    if (!CoherenceStream || isConnected) return;
+    setPermissionError(null);
+    if (Platform.OS === "android") {
+      const granted = await PermissionsAndroid.request(
+        PermissionsAndroid.PERMISSIONS.CAMERA
+      );
+      if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
+        setPermissionError("Camera permission is required to scan the desktop QR code.");
+        return;
+      }
+    }
+    setQrScannerOpen(true);
+  }
+
+  async function handleQrScanned(event: { nativeEvent: { payload: string } }) {
+    if (!CoherenceStream || qrPairingBusy) return;
+    const payload = event.nativeEvent?.payload;
+    if (!payload) return;
+    setQrPairingBusy(true);
+    setQrScannerOpen(false);
+    setPermissionError(null);
+    try {
+      await CoherenceStream.pairWithDesktop(payload);
+    } catch (e) {
+      setPermissionError(
+        e instanceof Error ? e.message : "Could not pair using scanned QR code."
+      );
+    } finally {
+      setQrPairingBusy(false);
+    }
+  }
+
   async function handleSwitchLens(facing?: "front" | "back") {
     if (!CoherenceStream) return;
     setTorchOn(false);
@@ -434,6 +562,39 @@ export default function App() {
     setMirror(next);
     if (!CoherenceStream) return;
     await CoherenceStream.setMirror(next);
+  }
+
+  async function handleToggleAudio(force?: boolean) {
+    const next = force ?? !audioEnabled;
+    if (!CoherenceStream) {
+      setAudioEnabled(next);
+      return;
+    }
+    setPermissionError(null);
+    if (next && Platform.OS === "android") {
+      const granted = await PermissionsAndroid.request(
+        PermissionsAndroid.PERMISSIONS.RECORD_AUDIO
+      );
+      if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
+        setAudioEnabled(false);
+        setPermissionError("Microphone permission is required for phone audio.");
+        return;
+      }
+    }
+    setAudioEnabled(next);
+    await CoherenceStream.setAudioEnabled(next);
+  }
+
+  async function handleSelectAudioSource(src: "camcorder" | "mic" | "voice_communication") {
+    setAudioSource(src);
+    if (!CoherenceStream) return;
+    await CoherenceStream.setAudioSource(src);
+  }
+
+  async function handleSelectCodec(codec: "h264" | "hevc") {
+    setVideoCodec(codec);
+    if (!CoherenceStream) return;
+    await CoherenceStream.setCodec(codec);
   }
 
   async function handleToggleTorch(force?: boolean) {
@@ -494,7 +655,7 @@ export default function App() {
           ? `Connected · ${status.clientIp ?? "Desktop"}`
           : status.state === "listening"
             ? `Not connected · ${endpointLabel}`
-            : "Standby";
+            : "Off";
 
   if (dimmed && isStreaming) {
     return (
@@ -631,6 +792,60 @@ export default function App() {
                   mirrored={status.activeLens === "front" ? false : mirror}
                   style={styles.previewNative}
                 />
+              ) : !isConnected && qrScannerOpen && CoherenceQrScannerView ? (
+                <>
+                  <CoherenceQrScannerView
+                    active={appForeground && activeTab === "camera"}
+                    onQrScanned={(e) => void handleQrScanned(e)}
+                    style={styles.previewNative}
+                  />
+                  <View pointerEvents="none" style={styles.qrReticleWrap}>
+                    <View style={styles.qrReticleBox} />
+                    <Text style={styles.qrReticleHint}>
+                      Point camera at Coherence Desktop QR
+                    </Text>
+                  </View>
+                  <View style={styles.stageTopActions}>
+                    <Pressable
+                      onPress={() => setQrScannerOpen(false)}
+                      accessibilityRole="button"
+                      accessibilityLabel="Close QR scanner"
+                      style={({ pressed }) => [
+                        styles.stageTopBtn,
+                        pressed && styles.btnPressedSoft,
+                      ]}
+                    >
+                      <Text style={styles.stageTopBtnText}>Cancel</Text>
+                    </Pressable>
+                  </View>
+                </>
+              ) : !isConnected && !backgroundActive ? (
+                <View style={styles.stageCenter}>
+                  <Text style={styles.stageEyebrow}>
+                    {CoherenceStream ? "Background service off" : "Dev build required"}
+                  </Text>
+                  <Text style={styles.stageTitle}>
+                    {CoherenceStream ? "Coherence is off" : "Native build missing"}
+                  </Text>
+                  <Text style={styles.stageSub}>
+                    {CoherenceStream
+                      ? "Camera, microphone, and background listeners are stopped."
+                      : "Run pnpm exec expo run:android to enable Camera2 streaming."}
+                  </Text>
+                  {CoherenceStream && (
+                    <View style={styles.stageActionRow}>
+                      <Pressable
+                        onPress={() => void handleToggleBackgroundService(true)}
+                        style={({ pressed }) => [
+                          styles.stageGhostBtn,
+                          pressed && styles.btnPressedSoft,
+                        ]}
+                      >
+                        <Text style={styles.stageGhostBtnText}>Turn on</Text>
+                      </Pressable>
+                    </View>
+                  )}
+                </View>
               ) : !isConnected ? (
                 <View style={styles.stageCenter}>
                   <Text style={styles.stageEyebrow}>
@@ -641,10 +856,29 @@ export default function App() {
                   </Text>
                   <Text style={styles.stageSub}>
                     {permissionError ??
-                      (!CoherenceStream
-                        ? "Run pnpm exec expo run:android to enable Camera2 streaming."
-                        : "Open Coherence Desktop and connect via Wi-Fi radar or USB.")}
+                      (qrPairingBusy
+                        ? "Pairing with Coherence Desktop…"
+                        : !CoherenceStream
+                          ? "Run pnpm exec expo run:android to enable Camera2 streaming."
+                          : "Open Coherence Desktop and connect via Wi-Fi radar, QR code, or USB.")}
                   </Text>
+                  {CoherenceStream && (
+                    <View style={styles.stageActionRow}>
+                      <Pressable
+                        onPress={() => void handleOpenQrScanner()}
+                        disabled={qrPairingBusy}
+                        style={({ pressed }) => [
+                          styles.stageGhostBtn,
+                          pressed && styles.btnPressedSoft,
+                          qrPairingBusy && styles.btnDisabled,
+                        ]}
+                      >
+                        <Text style={styles.stageGhostBtnText}>
+                          {qrPairingBusy ? "Pairing…" : "Scan Desktop QR"}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  )}
                 </View>
               ) : (
                 <View style={styles.stageCenter}>
@@ -691,6 +925,7 @@ export default function App() {
                       {zoomRatio > 1.05 ? ` · ${zoomRatio.toFixed(1)}×` : ""}
                       {rotationOffset > 0 ? ` · ${rotationOffset}°` : ""}
                       {mirror ? " · Mirror" : ""}
+                      {audioEnabled ? " · Mic" : ""}
                       {status.thermalWarning ? " · Warm" : ""}
                     </Text>
                   </View>
@@ -890,19 +1125,30 @@ export default function App() {
                       videoConfig.height === preset.config.height &&
                       videoConfig.fps === preset.config.fps &&
                       videoConfig.bitrate === preset.config.bitrate;
+                    const supported = isResolutionSupported(
+                      preset.config.width,
+                      preset.config.height,
+                      preset.config.fps
+                    );
                     return (
                       <Pressable
                         key={preset.id}
+                        disabled={!supported}
                         onPress={() => void applyVideoConfig(preset.config)}
                         style={({ pressed }) => [
                           styles.groupRow,
                           idx > 0 && styles.groupRowBorder,
                           pressed && styles.rowPressed,
+                          !supported && styles.rowMuted,
                         ]}
                       >
                         <View style={styles.rowTextCol}>
                           <Text style={styles.rowLabel}>{preset.label}</Text>
-                          <Text style={styles.rowSub}>{preset.subtitle}</Text>
+                          <Text style={styles.rowSub}>
+                            {supported
+                              ? preset.subtitle
+                              : `${preset.subtitle} · Unsupported on device`}
+                          </Text>
                         </View>
                         <View
                           style={[
@@ -923,25 +1169,36 @@ export default function App() {
                 <View style={styles.groupBox}>
                   <View style={styles.groupRow}>
                     <Text style={styles.rowLabel}>Resolution</Text>
-                    <View style={styles.miniSegmentGroup}>
+                    <ScrollView
+                      horizontal
+                      showsHorizontalScrollIndicator={false}
+                      contentContainerStyle={styles.miniSegmentGroup}
+                    >
                       {[
+                        { label: "480p", w: 848, h: 480 },
                         { label: "720p", w: 1280, h: 720 },
                         { label: "1080p", w: 1920, h: 1080 },
+                        { label: "1440p", w: 2560, h: 1440 },
+                        { label: "4K", w: 3840, h: 2160 },
                       ].map((opt) => {
                         const active = videoConfig.height === opt.h;
+                        const supported = isResolutionSupported(opt.w, opt.h, 30);
                         return (
                           <Pressable
                             key={opt.label}
+                            disabled={!supported}
                             onPress={() =>
                               void applyVideoConfig({
                                 ...videoConfig,
                                 width: opt.w,
                                 height: opt.h,
+                                fps: opt.h > 1080 ? 30 : videoConfig.fps,
                               })
                             }
                             style={[
                               styles.miniSegment,
                               active && styles.miniSegmentActive,
+                              !supported && styles.btnDisabled,
                             ]}
                           >
                             <Text
@@ -955,7 +1212,7 @@ export default function App() {
                           </Pressable>
                         );
                       })}
-                    </View>
+                    </ScrollView>
                   </View>
 
                   <View style={[styles.groupRow, styles.groupRowBorder]}>
@@ -963,9 +1220,13 @@ export default function App() {
                     <View style={styles.miniSegmentGroup}>
                       {[30, 60].map((fpsVal) => {
                         const active = videoConfig.fps === fpsVal;
+                        const supported =
+                          fpsVal === 30 ||
+                          isResolutionSupported(videoConfig.width, videoConfig.height, fpsVal);
                         return (
                           <Pressable
                             key={fpsVal}
+                            disabled={!supported}
                             onPress={() =>
                               void applyVideoConfig({
                                 ...videoConfig,
@@ -975,6 +1236,7 @@ export default function App() {
                             style={[
                               styles.miniSegment,
                               active && styles.miniSegmentActive,
+                              !supported && styles.btnDisabled,
                             ]}
                           >
                             <Text
@@ -993,11 +1255,20 @@ export default function App() {
 
                   <View style={[styles.groupRow, styles.groupRowBorder]}>
                     <Text style={styles.rowLabel}>Bitrate</Text>
-                    <View style={styles.miniSegmentGroup}>
+                    <ScrollView
+                      horizontal
+                      showsHorizontalScrollIndicator={false}
+                      contentContainerStyle={styles.miniSegmentGroup}
+                    >
                       {[
+                        { label: "1.5M", bps: 1_500_000 },
                         { label: "2.5M", bps: 2_500_000 },
                         { label: "4M", bps: 4_000_000 },
                         { label: "6M", bps: 6_000_000 },
+                        { label: "8.5M", bps: 8_500_000 },
+                        { label: "11M", bps: 11_000_000 },
+                        { label: "14M", bps: 14_000_000 },
+                        { label: "20M", bps: 20_000_000 },
                       ].map((opt) => {
                         const active = videoConfig.bitrate === opt.bps;
                         return (
@@ -1025,7 +1296,7 @@ export default function App() {
                           </Pressable>
                         );
                       })}
-                    </View>
+                    </ScrollView>
                   </View>
                 </View>
               </View>
@@ -1265,6 +1536,116 @@ export default function App() {
 
                   <View style={[styles.groupRow, styles.groupRowBorder]}>
                     <View style={styles.rowTextCol}>
+                      <Text style={styles.rowLabel}>Phone microphone</Text>
+                      <Text style={styles.rowSub}>
+                        Streams 48 kHz mono audio with noise suppression
+                      </Text>
+                    </View>
+                    <View style={styles.miniSegmentGroup}>
+                      {[false, true].map((enabled) => {
+                        const active = audioEnabled === enabled;
+                        return (
+                          <Pressable
+                            key={`audio-${String(enabled)}`}
+                            onPress={() => void handleToggleAudio(enabled)}
+                            style={[
+                              styles.miniSegment,
+                              active && styles.miniSegmentActive,
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.miniSegmentText,
+                                active && styles.miniSegmentTextActive,
+                              ]}
+                            >
+                              {enabled ? "On" : "Off"}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+
+                  <View style={[styles.groupRow, styles.groupRowBorder]}>
+                    <View style={styles.rowTextCol}>
+                      <Text style={styles.rowLabel}>Microphone profile</Text>
+                      <Text style={styles.rowSub}>
+                        Clean avoids fighting Zoom/Discord DSP; Call adds phone AEC
+                      </Text>
+                    </View>
+                    <View style={styles.miniSegmentGroup}>
+                      {(
+                        [
+                          { id: "camcorder", label: "Clean" },
+                          { id: "voice_communication", label: "AEC" },
+                          { id: "mic", label: "Raw" },
+                        ] as const
+                      ).map((opt) => {
+                        const active = audioSource === opt.id;
+                        return (
+                          <Pressable
+                            key={opt.id}
+                            onPress={() => void handleSelectAudioSource(opt.id)}
+                            style={[
+                              styles.miniSegment,
+                              active && styles.miniSegmentActive,
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.miniSegmentText,
+                                active && styles.miniSegmentTextActive,
+                              ]}
+                            >
+                              {opt.label}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+
+                  <View style={[styles.groupRow, styles.groupRowBorder]}>
+                    <View style={styles.rowTextCol}>
+                      <Text style={styles.rowLabel}>Video codec</Text>
+                      <Text style={styles.rowSub}>
+                        {status.hevcSupported
+                          ? "HEVC lowers Wi-Fi bandwidth at matching quality"
+                          : "H.264 active (hardware HEVC encoder unavailable)"}
+                      </Text>
+                    </View>
+                    <View style={styles.miniSegmentGroup}>
+                      {(["h264", "hevc"] as const).map((c) => {
+                        const active = videoCodec === c;
+                        const disabled = c === "hevc" && !status.hevcSupported;
+                        return (
+                          <Pressable
+                            key={c}
+                            disabled={disabled}
+                            onPress={() => void handleSelectCodec(c)}
+                            style={[
+                              styles.miniSegment,
+                              active && styles.miniSegmentActive,
+                              disabled && styles.btnDisabled,
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.miniSegmentText,
+                                active && styles.miniSegmentTextActive,
+                              ]}
+                            >
+                              {c === "h264" ? "H.264" : "HEVC"}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+
+                  <View style={[styles.groupRow, styles.groupRowBorder]}>
+                    <View style={styles.rowTextCol}>
                       <Text style={styles.rowLabel}>Flashlight torch</Text>
                       <Text style={styles.rowSub}>
                         {!isStreaming
@@ -1426,6 +1807,60 @@ export default function App() {
                       <Text style={styles.rowDangerAction}>Disconnect</Text>
                     </Pressable>
                   )}
+                </View>
+              </View>
+
+              <View style={styles.sectionBlock}>
+                <Text style={styles.sectionTitle}>Background & power</Text>
+                <View style={styles.groupBox}>
+                  <View style={styles.groupRow}>
+                    <View style={styles.rowTextCol}>
+                      <Text style={styles.rowLabel}>Background service</Text>
+                      <Text style={styles.rowSub}>
+                        {!CoherenceStream
+                          ? "Native build required"
+                          : !backgroundActive
+                            ? "Off · all camera, mic & background tasks stopped"
+                            : isStreaming
+                              ? "Camera & background stream active"
+                              : isConnected
+                                ? "Keeping desktop session alive in background"
+                                : "Listening on Wi-Fi radar & USB in background"}
+                      </Text>
+                    </View>
+                    <Switch
+                      value={backgroundActive}
+                      disabled={!CoherenceStream}
+                      onValueChange={(next) =>
+                        void handleToggleBackgroundService(next)
+                      }
+                      trackColor={{
+                        false: colors.bg.surfacePressed,
+                        true: colors.ink.primary,
+                      }}
+                      thumbColor={colors.ink.onSolid}
+                      accessibilityLabel="Background service"
+                    />
+                  </View>
+
+                  <Pressable
+                    disabled={!CoherenceStream}
+                    onPress={() => void handleQuitApp()}
+                    style={({ pressed }) => [
+                      styles.groupRow,
+                      styles.groupRowBorder,
+                      pressed && styles.rowPressed,
+                      !CoherenceStream && styles.rowMuted,
+                    ]}
+                  >
+                    <View style={styles.rowTextCol}>
+                      <Text style={styles.rowDangerLabel}>Quit Coherence</Text>
+                      <Text style={styles.rowSub}>
+                        Stop all background processes and close app
+                      </Text>
+                    </View>
+                    <Text style={styles.rowDangerAction}>Quit</Text>
+                  </Pressable>
                 </View>
               </View>
             </ScrollView>
@@ -1839,6 +2274,33 @@ const styles = StyleSheet.create({
     fontWeight: "500",
     color: colors.ink.onSolid,
     fontVariant: ["tabular-nums"],
+  },
+  qrReticleWrap: {
+    position: "absolute",
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 14,
+  },
+  qrReticleBox: {
+    width: 196,
+    height: 196,
+    borderRadius: 20,
+    borderWidth: 2,
+    borderColor: colors.bg.canvas,
+    backgroundColor: "rgba(11, 13, 12, 0.12)",
+  },
+  qrReticleHint: {
+    fontSize: 12.5,
+    fontWeight: "500",
+    color: colors.ink.onSolid,
+    backgroundColor: colors.overlay.hudDark,
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: 10,
   },
   stageTopActions: {
     position: "absolute",

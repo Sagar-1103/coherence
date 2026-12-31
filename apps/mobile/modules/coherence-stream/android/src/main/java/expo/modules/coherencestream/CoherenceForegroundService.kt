@@ -33,6 +33,12 @@ class CoherenceForegroundService : Service() {
     when (intent?.action) {
       ACTION_STOP_STREAM -> StreamerRegistry.active?.stopStream()
       ACTION_DISCONNECT -> StreamerRegistry.active?.disconnectClient()
+      ACTION_SHUTDOWN -> {
+        StreamerRegistry.active?.stopListening()
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
+        return START_NOT_STICKY
+      }
     }
 
     val streamer = StreamerRegistry.active
@@ -49,21 +55,30 @@ class CoherenceForegroundService : Service() {
     val clientIp = status?.get("clientIp") as? String
     val localIp = status?.get("localIp") as? String
     val port = status?.get("port") as? Int ?: Protocol.DEFAULT_PORT
+    val isAudioActive = (status?.get("audioEnabled") as? Boolean ?: false) &&
+      (isStreaming || clientIp != null)
 
     ensureChannel()
-    val notification = buildNotification(isStreaming, clientIp, localIp, port)
+    val notification = buildNotification(isStreaming, isAudioActive, clientIp, localIp, port)
 
     val hasCameraPerm = ContextCompat.checkSelfPermission(
       this,
       Manifest.permission.CAMERA
     ) == PackageManager.PERMISSION_GRANTED
+    val hasAudioPerm = ContextCompat.checkSelfPermission(
+      this,
+      Manifest.permission.RECORD_AUDIO
+    ) == PackageManager.PERMISSION_GRANTED
 
     val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      var mask = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
       if (isStreaming && hasCameraPerm) {
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-      } else {
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        mask = mask or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
       }
+      if (isAudioActive && hasAudioPerm) {
+        mask = mask or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+      }
+      mask
     } else {
       0
     }
@@ -107,6 +122,7 @@ class CoherenceForegroundService : Service() {
 
   private fun buildNotification(
     isStreaming: Boolean,
+    isAudioActive: Boolean,
     clientIp: String?,
     localIp: String?,
     port: Int
@@ -122,7 +138,9 @@ class CoherenceForegroundService : Service() {
     )
 
     val title = when {
+      isStreaming && isAudioActive -> "Coherence camera & mic live"
       isStreaming -> "Coherence camera live"
+      isAudioActive -> "Coherence mic live"
       clientIp != null -> "Coherence connected"
       else -> "Coherence ready in background"
     }
@@ -170,6 +188,17 @@ class CoherenceForegroundService : Service() {
       builder.addAction(0, "Disconnect", disconnectPending)
     }
 
+    val shutdownIntent = Intent(this, CoherenceForegroundService::class.java).apply {
+      action = ACTION_SHUTDOWN
+    }
+    val shutdownPending = PendingIntent.getService(
+      this,
+      3,
+      shutdownIntent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    )
+    builder.addAction(0, "Turn off", shutdownPending)
+
     return builder.build()
   }
 
@@ -179,6 +208,7 @@ class CoherenceForegroundService : Service() {
     private const val ACTION_SYNC = "expo.modules.coherencestream.ACTION_SYNC"
     private const val ACTION_STOP_STREAM = "expo.modules.coherencestream.ACTION_STOP_STREAM"
     private const val ACTION_DISCONNECT = "expo.modules.coherencestream.ACTION_DISCONNECT"
+    private const val ACTION_SHUTDOWN = "expo.modules.coherencestream.ACTION_SHUTDOWN"
 
     fun sync(context: Context, active: Boolean) {
       try {

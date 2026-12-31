@@ -3,12 +3,16 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-pub const VCAM_SHM_NAME: &str = "Local\\CoherenceVcamFrameV2";
-const SHM_MAGIC: u32 = 0x43485632; // "CHV2"
-const SHM_VERSION: u32 = 2;
+pub const VCAM_SHM_NAME: &str = "Local\\CoherenceVcamFrameV3";
+pub const VCAM_DEMAND_SHM_NAME: &str = "Local\\CoherenceVcamDemandV2";
+const SHM_MAGIC: u32 = 0x43485633; // "CHV3"
+const SHM_VERSION: u32 = 3;
+const DEMAND_MAGIC: u32 = 0x43484432; // "CHD2"
+const DEMAND_VERSION: u32 = 2;
 const SHM_FORMAT_I420: u32 = 1;
-const MAX_SHM_DIM: usize = 1920;
-pub const MAX_SHM_DATA_BYTES: usize = (1920 * 1080 * 3) / 2;
+pub const SHM_FLAG_FILL: u32 = 1 << 0;
+const MAX_SHM_DIM: usize = 3840;
+pub const MAX_SHM_DATA_BYTES: usize = (3840 * 2160 * 3) / 2;
 
 #[repr(C)]
 struct CoherenceVcamSlot {
@@ -16,7 +20,7 @@ struct CoherenceVcamSlot {
     width: u32,
     height: u32,
     format: u32,
-    reserved: u32,
+    flags: u32,
     timestamp_us: u64,
     data: [u8; MAX_SHM_DATA_BYTES],
 }
@@ -29,6 +33,16 @@ struct CoherenceVcamShm {
     front_idx: AtomicU32,
     global_seq: AtomicU64,
     slots: [CoherenceVcamSlot; 2],
+}
+
+#[repr(C)]
+struct CoherenceVcamDemandShm {
+    magic: u32,
+    version: u32,
+    consumer_count: AtomicU32,
+    requested_width: AtomicU32,
+    requested_height: AtomicU32,
+    requested_fps: AtomicU32,
 }
 
 fn normalize_rotation(rot: u16) -> u16 {
@@ -191,10 +205,13 @@ pub fn transform_i420(
 
 #[cfg(windows)]
 mod shm {
-    use super::{CoherenceVcamShm, MAX_SHM_DATA_BYTES, SHM_FORMAT_I420, SHM_MAGIC, SHM_VERSION, VCAM_SHM_NAME};
+    use super::{
+        CoherenceVcamDemandShm, CoherenceVcamShm, DEMAND_MAGIC, DEMAND_VERSION, MAX_SHM_DATA_BYTES,
+        SHM_FLAG_FILL, SHM_FORMAT_I420, SHM_MAGIC, SHM_VERSION, VCAM_DEMAND_SHM_NAME, VCAM_SHM_NAME,
+    };
     use std::ffi::c_void;
     use std::ptr;
-    use std::sync::atomic::{fence, Ordering};
+    use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
     const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
     const PAGE_READWRITE: u32 = 0x04;
@@ -243,6 +260,168 @@ mod shm {
     pub struct ShmWriter {
         mapping: *mut c_void,
         view: *mut CoherenceVcamShm,
+        legacy_v2: Option<ShmWriterV2>,
+    }
+
+    const VCAM_SHM_V2_NAME: &str = "Local\\CoherenceVcamFrameV2";
+    const SHM_V2_MAGIC: u32 = 0x43485632;
+    const SHM_V2_VERSION: u32 = 2;
+    const MAX_V2_DATA_BYTES: usize = (1920 * 1080 * 3) / 2;
+
+    #[repr(C)]
+    struct CoherenceVcamSlotV2 {
+        seq: AtomicU64,
+        width: u32,
+        height: u32,
+        format: u32,
+        reserved: u32,
+        timestamp_us: u64,
+        data: [u8; MAX_V2_DATA_BYTES],
+    }
+
+    #[repr(C)]
+    struct CoherenceVcamShmV2 {
+        magic: u32,
+        version: u32,
+        active: AtomicU32,
+        front_idx: AtomicU32,
+        global_seq: AtomicU64,
+        slots: [CoherenceVcamSlotV2; 2],
+    }
+
+    struct ShmWriterV2 {
+        mapping: *mut c_void,
+        view: *mut CoherenceVcamShmV2,
+    }
+
+    impl ShmWriterV2 {
+        fn legacy_dll_locked() -> bool {
+            let program_data =
+                std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".to_string());
+            let dir = std::path::PathBuf::from(program_data).join("Coherence");
+            dir.join("coherence_vcam.dll.old").exists()
+                || dir.join("coherence_vcam_mf.dll.old").exists()
+        }
+
+        fn open_if_needed() -> Option<Self> {
+            if !Self::legacy_dll_locked() {
+                return None;
+            }
+            let name_wide: Vec<u16> =
+                VCAM_SHM_V2_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+            let sddl_wide: Vec<u16> =
+                "D:(A;;GA;;;OW)(A;;GA;;;BA)(A;;GA;;;SY)(A;;GR;;;WD)(A;;GR;;;AC)\0"
+                    .encode_utf16()
+                    .collect();
+            let mut sd: *mut c_void = ptr::null_mut();
+            let sd_ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl_wide.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    ptr::null_mut(),
+                )
+            };
+            let sa = SecurityAttributes {
+                n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+                lp_security_descriptor: sd,
+                b_inherit_handle: 0,
+            };
+            let sa_ptr = if sd_ok != 0 && !sd.is_null() {
+                &sa as *const SecurityAttributes
+            } else {
+                ptr::null()
+            };
+            let total_size = std::mem::size_of::<CoherenceVcamShmV2>() as u32;
+            let mapping = unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    sa_ptr,
+                    PAGE_READWRITE,
+                    0,
+                    total_size,
+                    name_wide.as_ptr(),
+                )
+            };
+            if !sd.is_null() {
+                unsafe { LocalFree(sd) };
+            }
+            if mapping.is_null() {
+                return None;
+            }
+            let view_raw = unsafe {
+                MapViewOfFile(
+                    mapping,
+                    FILE_MAP_ALL_ACCESS,
+                    0,
+                    0,
+                    std::mem::size_of::<CoherenceVcamShmV2>(),
+                )
+            };
+            if view_raw.is_null() {
+                unsafe { CloseHandle(mapping) };
+                return None;
+            }
+            let view = view_raw as *mut CoherenceVcamShmV2;
+            unsafe {
+                let shm = &mut *view;
+                shm.magic = SHM_V2_MAGIC;
+                shm.version = SHM_V2_VERSION;
+                shm.active.store(0, Ordering::Release);
+                shm.front_idx.store(0, Ordering::Release);
+                shm.global_seq.store(0, Ordering::Release);
+                shm.slots[0].seq.store(0, Ordering::Release);
+                shm.slots[1].seq.store(0, Ordering::Release);
+            }
+            Some(Self { mapping, view })
+        }
+
+        fn write_frame(&mut self, width: u32, height: u32, timestamp_us: u64, i420: &[u8]) {
+            if width > 1920 || height > 1920 || i420.len() > MAX_V2_DATA_BYTES {
+                return;
+            }
+            unsafe {
+                let shm = &mut *self.view;
+                let cur_front = (shm.front_idx.load(Ordering::Relaxed) & 1) as usize;
+                let back_idx = 1 - cur_front;
+                let slot = &mut shm.slots[back_idx];
+                let prev = slot.seq.load(Ordering::Relaxed);
+                let odd = if prev == 0 { 1 } else if (prev & 1) == 0 { prev + 1 } else { prev + 2 };
+                slot.seq.store(odd, Ordering::Release);
+                fence(Ordering::Release);
+                slot.width = width;
+                slot.height = height;
+                slot.format = SHM_FORMAT_I420;
+                slot.reserved = 0;
+                slot.timestamp_us = timestamp_us;
+                slot.data[..i420.len()].copy_from_slice(i420);
+                fence(Ordering::Release);
+                slot.seq.store(odd + 1, Ordering::Release);
+                shm.magic = SHM_V2_MAGIC;
+                shm.version = SHM_V2_VERSION;
+                shm.front_idx.store(back_idx as u32, Ordering::Release);
+                shm.global_seq.fetch_add(1, Ordering::Release);
+                shm.active.store(1, Ordering::Release);
+            }
+        }
+
+        fn clear(&mut self) {
+            unsafe {
+                let shm = &mut *self.view;
+                shm.active.store(0, Ordering::Release);
+                shm.global_seq.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+
+    impl Drop for ShmWriterV2 {
+        fn drop(&mut self) {
+            self.clear();
+            unsafe {
+                UnmapViewOfFile(self.view as *const c_void);
+                CloseHandle(self.mapping);
+            }
+        }
     }
 
     unsafe impl Send for ShmWriter {}
@@ -325,10 +504,21 @@ mod shm {
                 shm.slots[1].seq.store(0, Ordering::Release);
             }
 
-            Some(Self { mapping, view })
+            Some(Self {
+                mapping,
+                view,
+                legacy_v2: ShmWriterV2::open_if_needed(),
+            })
         }
 
-        pub fn write_frame(&mut self, width: u32, height: u32, timestamp_us: u64, i420: &[u8]) {
+        pub fn write_frame(
+            &mut self,
+            width: u32,
+            height: u32,
+            timestamp_us: u64,
+            fill_framing: bool,
+            i420: &[u8],
+        ) {
             if i420.len() > MAX_SHM_DATA_BYTES {
                 return;
             }
@@ -352,7 +542,7 @@ mod shm {
                 slot.width = width;
                 slot.height = height;
                 slot.format = SHM_FORMAT_I420;
-                slot.reserved = 0;
+                slot.flags = if fill_framing { SHM_FLAG_FILL } else { 0 };
                 slot.timestamp_us = timestamp_us;
                 slot.data[..i420.len()].copy_from_slice(i420);
 
@@ -365,6 +555,12 @@ mod shm {
                 shm.global_seq.fetch_add(1, Ordering::Release);
                 shm.active.store(1, Ordering::Release);
             }
+            if self.legacy_v2.is_none() && ShmWriterV2::legacy_dll_locked() {
+                self.legacy_v2 = ShmWriterV2::open_if_needed();
+            }
+            if let Some(v2) = self.legacy_v2.as_mut() {
+                v2.write_frame(width, height, timestamp_us, i420);
+            }
         }
 
         pub fn clear(&mut self) {
@@ -372,6 +568,9 @@ mod shm {
                 let shm = &mut *self.view;
                 shm.active.store(0, Ordering::Release);
                 shm.global_seq.fetch_add(1, Ordering::Release);
+            }
+            if let Some(v2) = self.legacy_v2.as_mut() {
+                v2.clear();
             }
         }
     }
@@ -385,20 +584,155 @@ mod shm {
             }
         }
     }
+
+    pub struct DemandReader {
+        mapping: *mut c_void,
+        view: *const CoherenceVcamDemandShm,
+    }
+
+    unsafe impl Send for DemandReader {}
+    unsafe impl Sync for DemandReader {}
+
+    impl DemandReader {
+        pub fn open_or_create() -> Option<Self> {
+            let name_wide: Vec<u16> = VCAM_DEMAND_SHM_NAME
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let sddl_wide: Vec<u16> =
+                "D:(A;;GA;;;OW)(A;;GA;;;BA)(A;;GA;;;SY)(A;;GA;;;WD)(A;;GA;;;AC)\0"
+                    .encode_utf16()
+                    .collect();
+
+            let mut sd: *mut c_void = ptr::null_mut();
+            let sd_ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl_wide.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    ptr::null_mut(),
+                )
+            };
+            let sa = SecurityAttributes {
+                n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+                lp_security_descriptor: sd,
+                b_inherit_handle: 0,
+            };
+            let sa_ptr = if sd_ok != 0 && !sd.is_null() {
+                &sa as *const SecurityAttributes
+            } else {
+                ptr::null()
+            };
+
+            let size = std::mem::size_of::<CoherenceVcamDemandShm>() as u32;
+            let mapping = unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    sa_ptr,
+                    PAGE_READWRITE,
+                    0,
+                    size,
+                    name_wide.as_ptr(),
+                )
+            };
+            if !sd.is_null() {
+                unsafe { LocalFree(sd) };
+            }
+            if mapping.is_null() {
+                return None;
+            }
+            let view_raw = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size as usize) };
+            if view_raw.is_null() {
+                unsafe { CloseHandle(mapping) };
+                return None;
+            }
+            let view = view_raw as *mut CoherenceVcamDemandShm;
+            unsafe {
+                if (*view).magic != DEMAND_MAGIC || (*view).version != DEMAND_VERSION {
+                    (*view).magic = DEMAND_MAGIC;
+                    (*view).version = DEMAND_VERSION;
+                    (*view).consumer_count.store(0, Ordering::Release);
+                    (*view).requested_width.store(0, Ordering::Release);
+                    (*view).requested_height.store(0, Ordering::Release);
+                    (*view).requested_fps.store(0, Ordering::Release);
+                }
+            }
+            Some(Self { mapping, view })
+        }
+
+        pub fn consumer_count(&self) -> u32 {
+            unsafe { (*self.view).consumer_count.load(Ordering::Acquire) }
+        }
+
+        pub fn requested_size(&self) -> Option<(u32, u32, u32)> {
+            unsafe {
+                let count = (*self.view).consumer_count.load(Ordering::Acquire);
+                if count == 0 {
+                    return None;
+                }
+                let w = (*self.view).requested_width.load(Ordering::Acquire);
+                let h = (*self.view).requested_height.load(Ordering::Acquire);
+                let fps = (*self.view).requested_fps.load(Ordering::Acquire);
+                if w > 0 && h > 0 {
+                    Some((w, h, fps))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    impl Drop for DemandReader {
+        fn drop(&mut self) {
+            unsafe {
+                UnmapViewOfFile(self.view as *const c_void);
+                CloseHandle(self.mapping);
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
 mod shm {
+    #[cfg(target_os = "linux")]
+    pub type ShmWriter = crate::vcam_linux::LinuxVcamWriter;
+
+    #[cfg(not(target_os = "linux"))]
     pub struct ShmWriter;
 
+    #[cfg(not(target_os = "linux"))]
     impl ShmWriter {
         pub fn open_or_create() -> Option<Self> {
             None
         }
 
-        pub fn write_frame(&mut self, _width: u32, _height: u32, _timestamp_us: u64, _i420: &[u8]) {}
+        pub fn write_frame(
+            &mut self,
+            _width: u32,
+            _height: u32,
+            _timestamp_us: u64,
+            _fill_framing: bool,
+            _i420: &[u8],
+        ) {
+        }
 
         pub fn clear(&mut self) {}
+    }
+
+    pub struct DemandReader;
+
+    impl DemandReader {
+        pub fn open_or_create() -> Option<Self> {
+            None
+        }
+
+        pub fn consumer_count(&self) -> u32 {
+            0
+        }
+
+        pub fn requested_size(&self) -> Option<(u32, u32, u32)> {
+            None
+        }
     }
 }
 
@@ -414,6 +748,7 @@ fn publish_to_shm(
     scratch: &mut Vec<u8>,
     frame: &DecodedFrame,
     mirror: bool,
+    fill_framing: bool,
 ) {
     let w = frame.width as usize;
     let h = frame.height as usize;
@@ -432,13 +767,20 @@ fn publish_to_shm(
                 w as u32,
                 h as u32,
                 frame.timestamp_us,
+                fill_framing,
                 &frame.i420[..needed],
             );
         }
     } else if let Some((out_w, out_h)) =
         transform_i420(&frame.i420, w, h, rot, mirror, scratch)
     {
-        writer.write_frame(out_w as u32, out_h as u32, frame.timestamp_us, scratch);
+        writer.write_frame(
+            out_w as u32,
+            out_h as u32,
+            frame.timestamp_us,
+            fill_framing,
+            scratch,
+        );
     }
 }
 
@@ -447,13 +789,21 @@ fn publish_to_shm(
 /// Uses a 1-slot background worker so the H.264 decoder thread never stalls on rotation/SHM writes.
 pub struct VcamSink {
     mailbox: Arc<(Mutex<VcamMailbox>, Condvar)>,
+    demand: Option<Arc<shm::DemandReader>>,
+    framing_fill: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl VcamSink {
     pub fn new(mirror: Arc<AtomicBool>) -> Self {
+        Self::with_framing(mirror, Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn with_framing(mirror: Arc<AtomicBool>, framing_fill: Arc<AtomicBool>) -> Self {
         let mailbox = Arc::new((Mutex::new(VcamMailbox::default()), Condvar::new()));
+        let demand = shm::DemandReader::open_or_create().map(Arc::new);
         let worker_box = Arc::clone(&mailbox);
+        let fill_flag = Arc::clone(&framing_fill);
         let handle = thread::Builder::new()
             .name("coherence-vcam-writer".into())
             .spawn(move || {
@@ -497,6 +847,7 @@ impl VcamSink {
                                 &mut scratch,
                                 &frame,
                                 mirror.load(Ordering::Relaxed),
+                                fill_flag.load(Ordering::Relaxed),
                             );
                         }
                     }
@@ -506,8 +857,30 @@ impl VcamSink {
 
         Self {
             mailbox,
+            demand,
+            framing_fill,
             worker: Mutex::new(handle),
         }
+    }
+
+    pub fn set_framing_fill(&self, fill: bool) {
+        self.framing_fill.store(fill, Ordering::Relaxed);
+    }
+
+    /// Returns `(consumer_count, requested_size)` from shared memory demand feedback.
+    pub fn demand_info(&self) -> (u32, Option<(u32, u32, u32)>) {
+        let Some(ref d) = self.demand else {
+            return (0, None);
+        };
+        (d.consumer_count(), d.requested_size())
+    }
+
+    /// Number of currently streaming DirectShow or Media Foundation virtual camera consumers.
+    pub fn consumer_count(&self) -> u32 {
+        self.demand
+            .as_ref()
+            .map(|d| d.consumer_count())
+            .unwrap_or(0)
     }
 }
 
@@ -558,7 +931,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(CoherenceVcamSlot, width), 8);
         assert_eq!(std::mem::offset_of!(CoherenceVcamSlot, height), 12);
         assert_eq!(std::mem::offset_of!(CoherenceVcamSlot, format), 16);
-        assert_eq!(std::mem::offset_of!(CoherenceVcamSlot, reserved), 20);
+        assert_eq!(std::mem::offset_of!(CoherenceVcamSlot, flags), 20);
         assert_eq!(std::mem::offset_of!(CoherenceVcamSlot, timestamp_us), 24);
         assert_eq!(std::mem::offset_of!(CoherenceVcamSlot, data), 32);
 
@@ -617,15 +990,21 @@ mod tests {
     }
 
     #[test]
-    fn transform_i420_portrait_1080p_fits_shm() {
+    fn transform_i420_portrait_1080p_and_4k_fit_shm() {
         let mut i420 = vec![0u8; 1920 * 1080 * 3 / 2];
         i420[0] = 0xAA;
         let mut out = Vec::new();
         let dims = transform_i420(&i420, 1920, 1080, 90, false, &mut out);
         assert_eq!(dims, Some((1080, 1920)));
-        assert_eq!(out.len(), MAX_SHM_DATA_BYTES);
+        assert_eq!(out.len(), 1920 * 1080 * 3 / 2);
         // Top-left (0,0) rotated 90 CW moves to top-right (1079, 0) in 1080x1920.
         assert_eq!(out[1079], 0xAA);
+
+        let uhd = vec![0u8; 3840 * 2160 * 3 / 2];
+        let mut out_uhd = Vec::new();
+        let dims_uhd = transform_i420(&uhd, 3840, 2160, 90, false, &mut out_uhd);
+        assert_eq!(dims_uhd, Some((2160, 3840)));
+        assert_eq!(out_uhd.len(), MAX_SHM_DATA_BYTES);
     }
 
     #[cfg(windows)]

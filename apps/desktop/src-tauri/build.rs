@@ -81,9 +81,13 @@ fn compile_windows_vcam() {
     let vcam_dir = manifest_dir.join("../../../drivers/windows-vcam");
     let cpp_path = vcam_dir.join("coherence_vcam.cpp");
     let def_path = vcam_dir.join("coherence_vcam.def");
+    let mf_cpp_path = vcam_dir.join("coherence_vcam_mf.cpp");
+    let mf_def_path = vcam_dir.join("coherence_vcam_mf.def");
 
     println!("cargo:rerun-if-changed={}", cpp_path.display());
     println!("cargo:rerun-if-changed={}", def_path.display());
+    println!("cargo:rerun-if-changed={}", mf_cpp_path.display());
+    println!("cargo:rerun-if-changed={}", mf_def_path.display());
 
     let target = env::var("TARGET").unwrap_or_else(|_| "x86_64-pc-windows-msvc".to_string());
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
@@ -130,9 +134,51 @@ fn compile_windows_vcam() {
         );
     }
 
+    let mf_obj_path = out_dir.join("coherence_vcam_mf.obj");
+    let mf_dll_path = out_dir.join("coherence_vcam_mf.dll");
+    let mut mf_cmd = cl.to_command();
+    mf_cmd
+        .arg("/nologo")
+        .arg("/std:c++17")
+        .arg("/LD")
+        .arg("/EHsc")
+        .arg("/O2")
+        .arg("/W3")
+        .arg("/DUNICODE")
+        .arg("/D_UNICODE")
+        .arg("/D_CRT_SECURE_NO_WARNINGS")
+        .arg(format!("/I{}", out_dir.display()))
+        .arg(&mf_cpp_path)
+        .arg(format!("/Fo:{}", mf_obj_path.display()))
+        .arg(format!("/Fe:{}", mf_dll_path.display()))
+        .arg("/link")
+        .arg(format!("/DEF:{}", mf_def_path.display()))
+        .arg("mfplat.lib")
+        .arg("mfuuid.lib")
+        .arg("mf.lib")
+        .arg("ole32.lib")
+        .arg("oleaut32.lib")
+        .arg("advapi32.lib")
+        .arg("uuid.lib")
+        .arg("user32.lib");
+
+    let mf_out = mf_cmd.output().expect("failed to execute cl.exe for coherence_vcam_mf.dll");
+    if !mf_out.status.success() {
+        let stdout = String::from_utf8_lossy(&mf_out.stdout);
+        let stderr = String::from_utf8_lossy(&mf_out.stderr);
+        panic!(
+            "Failed to build coherence_vcam_mf.dll (exit {:?}):\n{}\n{}",
+            mf_out.status.code(),
+            stdout,
+            stderr
+        );
+    }
+
     if let Some(profile_dir) = out_dir.ancestors().nth(3) {
         let target_dll = Path::new(profile_dir).join("coherence_vcam.dll");
         let _ = std::fs::copy(&dll_path, target_dll);
+        let target_mf_dll = Path::new(profile_dir).join("coherence_vcam_mf.dll");
+        let _ = std::fs::copy(&mf_dll_path, target_mf_dll);
     }
 }
 

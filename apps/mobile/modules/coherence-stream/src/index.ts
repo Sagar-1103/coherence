@@ -22,6 +22,11 @@ export interface StreamStatus {
   bitrate?: number;
   activeLens: "front" | "back";
   mirror?: boolean;
+  audioEnabled?: boolean;
+  audioSource?: "camcorder" | "mic" | "voice_communication";
+  codec?: "h264" | "hevc";
+  hevcSupported?: boolean;
+  supportedResolutions?: Array<{ width: number; height: number; fps: number }>;
   rotationOffset?: number;
   orientationLock?: "auto" | "portrait" | "landscape";
   zoomRatio?: number;
@@ -35,6 +40,7 @@ export interface StreamStatus {
 }
 
 export interface StreamPermissionRequest {
+  kind?: "camera" | "audio";
   width: number;
   height: number;
   fps: number;
@@ -45,18 +51,23 @@ export interface StreamPermissionRequest {
 interface CoherenceStreamNativeModule {
   startListening(port?: number): Promise<void>;
   stopListening(): Promise<void>;
+  shutdownApp(): Promise<void>;
   disconnectClient(): Promise<void>;
   startStream(options?: StreamOptions): Promise<void>;
   stopStream(): Promise<void>;
   switchCamera(facing?: string): Promise<void>;
   setTorch(enabled: boolean): Promise<void>;
   setMirror(enabled: boolean): Promise<void>;
+  setAudioEnabled(enabled: boolean): Promise<void>;
+  setAudioSource(source: "camcorder" | "mic" | "voice_communication"): Promise<void>;
+  setCodec(codec: "h264" | "hevc"): Promise<void>;
   setRotationOffset(degrees: number): Promise<void>;
   setOrientationLock(mode: "auto" | "portrait" | "landscape"): Promise<void>;
   setZoom(ratio: number): Promise<void>;
   setExposure(ev: number): Promise<void>;
   triggerFocus(): Promise<void>;
   setAuthPin(pin: string | null): Promise<void>;
+  pairWithDesktop(payloadUri: string): Promise<{ host: string; port: number }>;
   requestIdr(): Promise<void>;
   setQuality(options?: StreamOptions): Promise<void>;
   getStatus(): StreamStatus;
@@ -79,4 +90,13 @@ export interface CoherencePreviewProps extends ViewProps {
 
 export const CoherencePreviewView = CoherenceStream
   ? requireNativeViewManager<CoherencePreviewProps>("CoherenceStream")
+  : null;
+
+export interface CoherenceQrScannerProps extends ViewProps {
+  active?: boolean;
+  onQrScanned?: (event: { nativeEvent: { payload: string } }) => void;
+}
+
+export const CoherenceQrScannerView = CoherenceStream
+  ? requireNativeViewManager<CoherenceQrScannerProps>("CoherenceStream", "CoherenceQrScannerView")
   : null;

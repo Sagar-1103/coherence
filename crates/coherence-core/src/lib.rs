@@ -1,9 +1,32 @@
 pub mod adb;
+pub mod audio;
+#[cfg(target_os = "linux")]
+pub mod audio_linux;
 pub mod decoder;
 pub mod discovery;
+pub mod frame_fx;
+pub mod pairing;
+pub mod quality;
 pub mod session;
 pub mod vcam;
+#[cfg(target_os = "linux")]
+pub mod vcam_linux;
 
+pub use audio::{list_audio_outputs, AudioOutputDevice, AudioRouter, AudioSink};
+pub use decoder::{supports_hevc_decode, DecoderPreference, VideoCodec};
+pub use frame_fx::{AspectRatioPreset, FramingMode, VideoAdjustments};
+pub use quality::{QualityPolicy, QualityTarget};
+
+#[cfg(target_os = "linux")]
+pub use vcam_linux::{linux_vcam_status_summary, setup_linux_vcam};
+#[cfg(not(target_os = "linux"))]
+pub fn linux_vcam_status_summary() -> (bool, Option<String>, String) {
+    (false, None, String::new())
+}
+#[cfg(not(target_os = "linux"))]
+pub fn setup_linux_vcam() -> Result<(), String> {
+    Err("v4l2loopback is Linux-only".to_string())
+}
 pub use discovery::{discover_wifi_devices, DiscoveredDevice};
 
 use std::sync::Arc;
@@ -74,6 +97,20 @@ pub struct StreamStats {
     pub exposure_max: i32,
     pub orientation_lock: String,
     pub color_space: String,
+    pub active_decoder: Option<String>,
+    pub audio_enabled: bool,
+    pub audio_level: f32,
+    pub audio_source: String,
+    pub codec: String,
+    pub paused: bool,
+    pub wifi_ip: Option<String>,
+    pub wifi_port: Option<u16>,
+    pub supported_resolutions: Vec<coherence_protocol::ResolutionOption>,
+    pub auto_quality_active: bool,
+    pub thermal_throttled: bool,
+    pub vcam_requested_width: Option<u32>,
+    pub vcam_requested_height: Option<u32>,
+    pub vcam_requested_fps: Option<u32>,
 }
 
 impl Default for StreamStats {
@@ -100,6 +137,20 @@ impl Default for StreamStats {
             exposure_max: 0,
             orientation_lock: "auto".to_string(),
             color_space: "bt601".to_string(),
+            active_decoder: None,
+            audio_enabled: false,
+            audio_level: 0.0,
+            audio_source: "camcorder".to_string(),
+            codec: "h264".to_string(),
+            paused: false,
+            wifi_ip: None,
+            wifi_port: None,
+            supported_resolutions: Vec::new(),
+            auto_quality_active: false,
+            thermal_throttled: false,
+            vcam_requested_width: None,
+            vcam_requested_height: None,
+            vcam_requested_fps: None,
         }
     }
 }

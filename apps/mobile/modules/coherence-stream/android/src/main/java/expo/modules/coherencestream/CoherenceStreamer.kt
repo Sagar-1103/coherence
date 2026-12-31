@@ -12,10 +12,18 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.StreamConfigurationMap
+import android.media.AudioFormat
+import android.media.AudioRecord
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.net.wifi.WifiManager
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
@@ -27,6 +35,7 @@ import android.util.Range
 import android.view.OrientationEventListener
 import android.view.Surface
 import androidx.core.content.ContextCompat
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.DataInputStream
@@ -75,7 +84,9 @@ internal class CoherenceStreamer(
   private var captureBuilder: CaptureRequest.Builder? = null
   private var mediaCodec: MediaCodec? = null
   private var encoderSurface: Surface? = null
-  private var previewSurface: Surface? = null
+  @Volatile private var previewSurface: Surface? = null
+  @Volatile private var activeSessionPreviewSurface: Surface? = null
+  private val captureGeneration = AtomicLong(0)
   private var wakeLock: PowerManager.WakeLock? = null
 
   private val clientLock = Any()
@@ -107,6 +118,14 @@ internal class CoherenceStreamer(
   private var activeFacing = "back"
   private var torchEnabled = false
   @Volatile private var mirrorEnabled = false
+  @Volatile private var videoCodec = "h264"
+  @Volatile private var audioSourceMode = "camcorder"
+  @Volatile private var audioEnabled = false
+  @Volatile private var audioRecording = false
+  private var audioThread: Thread? = null
+  private var audioRecord: AudioRecord? = null
+  private var aec: AcousticEchoCanceler? = null
+  private var ns: NoiseSuppressor? = null
   @Volatile private var rotationOffset = 0
   @Volatile private var orientationLock = "auto"
   @Volatile private var zoomRatio = 1.0f
@@ -125,6 +144,7 @@ internal class CoherenceStreamer(
   private var orientationListener: OrientationEventListener? = null
 
   fun setPreviewSurface(surface: Surface?) {
+    if (previewSurface === surface) return
     previewSurface = surface
     if (streaming.get()) {
       cameraHandler?.post { restartCaptureSession() }
@@ -154,7 +174,17 @@ internal class CoherenceStreamer(
 
   @Synchronized
   fun stopListening() {
-    if (!listening.getAndSet(false)) {
+    val wasActive = listening.getAndSet(false) ||
+      streaming.get() ||
+      clientSocket != null ||
+      serverSocket != null ||
+      discoverySocket != null
+    audioEnabled = false
+    if (!wasActive) {
+      releaseWifiLocks()
+      releaseWakeLock()
+      CoherenceForegroundService.sync(context, active = false)
+      emitStatus("idle", null)
       return
     }
     activeClientId.incrementAndGet()
@@ -187,6 +217,12 @@ internal class CoherenceStreamer(
     CoherenceForegroundService.sync(context, active = false)
 
     emitStatus("idle", null)
+  }
+
+  @Synchronized
+  fun shutdownCompletely() {
+    stopListening()
+    clearCallbacks()
   }
 
   @Synchronized
@@ -326,6 +362,158 @@ internal class CoherenceStreamer(
 
   fun setMirror(enabled: Boolean) {
     mirrorEnabled = enabled
+    if (clientSocket != null) {
+      sendTelemetry()
+    }
+    emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
+  }
+
+  private fun querySupportedResolutions(): List<Map<String, Int>> {
+    val candidates = listOf(
+      Triple(848, 480, 30),
+      Triple(1280, 720, 30),
+      Triple(1280, 720, 60),
+      Triple(1920, 1080, 30),
+      Triple(1920, 1080, 60),
+      Triple(2560, 1440, 30),
+      Triple(3840, 2160, 30)
+    )
+    return try {
+      val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+      var maxCamW = 1920
+      var maxCamH = 1080
+      var maxCamFps = 30
+      for (id in manager.cameraIdList) {
+        val chars = manager.getCameraCharacteristics(id)
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val sizes = map?.getOutputSizes(MediaRecorder::class.java)
+        sizes?.forEach { sz ->
+          if (sz.width >= maxCamW && sz.height >= maxCamH) {
+            maxCamW = sz.width
+            maxCamH = sz.height
+          }
+        }
+        val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+        fpsRanges?.forEach { r ->
+          if (r.upper > maxCamFps) maxCamFps = r.upper
+        }
+      }
+
+      val encList = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { it.isEncoder }
+      val avcCaps = encList.firstOrNull {
+        it.supportedTypes.any { t -> t.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) }
+      }?.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)?.videoCapabilities
+      val hevcCaps = encList.firstOrNull {
+        it.supportedTypes.any { t -> t.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) }
+      }?.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_HEVC)?.videoCapabilities
+
+      candidates.filter { (w, h, fps) ->
+        val camFits = w <= maxCamW && h <= maxCamH && fps <= maxCamFps
+        val codecFits = (avcCaps?.areSizeAndRateSupported(w, h, fps.toDouble()) == true) ||
+          (hevcCaps?.areSizeAndRateSupported(w, h, fps.toDouble()) == true) ||
+          (w <= 1920 && h <= 1080 && fps <= 30)
+        camFits && codecFits
+      }.map { (w, h, fps) ->
+        mapOf("width" to w, "height" to h, "fps" to fps)
+      }
+    } catch (_: Exception) {
+      listOf(
+        mapOf("width" to 848, "height" to 480, "fps" to 30),
+        mapOf("width" to 1280, "height" to 720, "fps" to 30),
+        mapOf("width" to 1920, "height" to 1080, "fps" to 30)
+      )
+    }
+  }
+
+  fun isHevcSupported(): Boolean {
+    return try {
+      val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+      list.codecInfos.any { info ->
+        info.isEncoder && info.supportedTypes.any {
+          it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true)
+        }
+      }
+    } catch (_: Exception) {
+      false
+    }
+  }
+
+  fun setCodec(codec: String) {
+    val wantHevc = codec.equals("hevc", ignoreCase = true) || codec.equals("h265", ignoreCase = true)
+    val next = if (wantHevc && isHevcSupported()) "hevc" else "h264"
+    if (videoCodec == next) {
+      emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
+      return
+    }
+    videoCodec = next
+    if (streaming.get()) {
+      cameraHandler?.post {
+        spsPpsConfig = null
+        dropUntilIdr = true
+        closeCamera()
+        stopMediaCodec()
+        startMediaCodec()
+        openCamera(activeFacing)
+        sendVideoConfig()
+      }
+    }
+    if (clientSocket != null) {
+      sendTelemetry()
+    }
+    emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
+  }
+
+  @Synchronized
+  fun setAudioSource(source: String) {
+    val normalized = when (source.lowercase()) {
+      "voice_communication", "voice" -> "voice_communication"
+      "mic" -> "mic"
+      else -> "camcorder"
+    }
+    if (audioSourceMode == normalized) {
+      emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
+      return
+    }
+    audioSourceMode = normalized
+    if (audioRecording && audioEnabled && clientSocket != null) {
+      stopAudioCapture()
+      startAudioCapture()
+    }
+    if (clientSocket != null) {
+      sendTelemetry()
+    }
+    emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
+  }
+
+  @Synchronized
+  fun setAudioEnabled(enabled: Boolean) {
+    if (enabled) {
+      val hasAudioPerm = ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.RECORD_AUDIO
+      ) == PackageManager.PERMISSION_GRANTED
+      if (!hasAudioPerm) {
+        onPermissionRequired?.invoke(
+          mapOf(
+            "kind" to "audio",
+            "width" to streamWidth,
+            "height" to streamHeight,
+            "fps" to streamFps,
+            "bitrate" to streamBitrate,
+            "facing" to activeFacing
+          )
+        )
+        return
+      }
+      audioEnabled = true
+      if (clientSocket != null) {
+        startAudioCapture()
+      }
+    } else {
+      audioEnabled = false
+      stopAudioCapture()
+    }
+    syncPowerAndServiceState()
     if (clientSocket != null) {
       sendTelemetry()
     }
@@ -609,7 +797,8 @@ internal class CoherenceStreamer(
   }
 
   private fun createEncoderFormat(profile: Int?): MediaFormat {
-    return MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, streamWidth, streamHeight).apply {
+    val mime = if (videoCodec == "hevc") MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+    return MediaFormat.createVideoFormat(mime, streamWidth, streamHeight).apply {
       setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
       setInteger(MediaFormat.KEY_BIT_RATE, streamBitrate)
       setInteger(MediaFormat.KEY_FRAME_RATE, streamFps)
@@ -627,30 +816,39 @@ internal class CoherenceStreamer(
       }
       if (profile != null) {
         setInteger(MediaFormat.KEY_PROFILE, profile)
-        setInteger(
-          MediaFormat.KEY_LEVEL,
-          if (streamWidth > 1280) {
-            MediaCodecInfo.CodecProfileLevel.AVCLevel4
-          } else {
-            MediaCodecInfo.CodecProfileLevel.AVCLevel31
+        if (videoCodec != "hevc") {
+          val level = when {
+            streamWidth > 2560 -> MediaCodecInfo.CodecProfileLevel.AVCLevel51
+            streamWidth > 1920 -> MediaCodecInfo.CodecProfileLevel.AVCLevel5
+            streamWidth > 1280 && streamFps > 30 -> MediaCodecInfo.CodecProfileLevel.AVCLevel42
+            streamWidth > 1280 -> MediaCodecInfo.CodecProfileLevel.AVCLevel4
+            streamFps > 30 -> MediaCodecInfo.CodecProfileLevel.AVCLevel32
+            else -> MediaCodecInfo.CodecProfileLevel.AVCLevel31
           }
-        )
-        setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-          setInteger(MediaFormat.KEY_OPERATING_RATE, streamFps)
+          setInteger(MediaFormat.KEY_LEVEL, level)
         }
+      }
+      setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        setInteger(MediaFormat.KEY_OPERATING_RATE, streamFps)
       }
     }
   }
 
   private fun startMediaCodec() {
-    val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-    // Prefer Baseline for zero-reordering hardware encode & fast OpenH264 software decode.
-    val candidates = listOf<Int?>(
-      MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline,
-      MediaCodecInfo.CodecProfileLevel.AVCProfileMain,
-      null
-    )
+    val useHevc = videoCodec == "hevc" && isHevcSupported()
+    val mime = if (useHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+    val codec = MediaCodec.createEncoderByType(mime)
+    // Prefer Baseline for zero-reordering H.264 encode, or Main for HEVC.
+    val candidates = if (useHevc) {
+      listOf<Int?>(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, null)
+    } else {
+      listOf<Int?>(
+        MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline,
+        MediaCodecInfo.CodecProfileLevel.AVCProfileMain,
+        null
+      )
+    }
     var configured = false
     for (profile in candidates) {
       try {
@@ -850,10 +1048,16 @@ internal class CoherenceStreamer(
 
   private fun restartCaptureSession() {
     val device = cameraDevice ?: return
+    val targetPreview = previewSurface?.takeIf { it.isValid }
+    if (captureSession != null && activeSessionPreviewSurface === targetPreview) {
+      return
+    }
+    captureGeneration.incrementAndGet()
     try {
       captureSession?.close()
     } catch (_: Exception) {}
     captureSession = null
+    activeSessionPreviewSurface = null
     val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     val range = try {
       pickBestFpsRange(manager.getCameraCharacteristics(device.id), streamFps)
@@ -889,10 +1093,12 @@ internal class CoherenceStreamer(
   private fun startCaptureSession(device: CameraDevice, fpsRange: Range<Int>) {
     val encSurf = encoderSurface ?: return
     val surfaces = mutableListOf(encSurf)
-    val prevSurf = previewSurface
-    if (prevSurf != null && prevSurf.isValid) {
+    val prevSurf = previewSurface?.takeIf { it.isValid }
+    if (prevSurf != null) {
       surfaces.add(prevSurf)
     }
+    activeSessionPreviewSurface = prevSurf
+    val sessionGen = captureGeneration.incrementAndGet()
 
     try {
       val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
@@ -919,7 +1125,12 @@ internal class CoherenceStreamer(
       @Suppress("DEPRECATION")
       device.createCaptureSession(surfaces, object : CameraCaptureSession.StateCallback() {
         override fun onConfigured(session: CameraCaptureSession) {
-          if (!streaming.get()) return
+          if (!streaming.get() || captureGeneration.get() != sessionGen) {
+            try {
+              session.close()
+            } catch (_: Exception) {}
+            return
+          }
           captureSession = session
           try {
             session.setRepeatingRequest(builder.build(), null, cameraHandler)
@@ -928,6 +1139,14 @@ internal class CoherenceStreamer(
         }
 
         override fun onConfigureFailed(session: CameraCaptureSession) {
+          if (!streaming.get() || captureGeneration.get() != sessionGen) return
+          if (prevSurf != null) {
+            // Fall back to encoder-only session instead of dropping the stream, then retry preview once if still valid.
+            activeSessionPreviewSurface = null
+            previewSurface = null
+            startCaptureSession(device, fpsRange)
+            return
+          }
           emitStatus("error", null, "Failed to configure camera session")
         }
       }, cameraHandler)
@@ -937,6 +1156,8 @@ internal class CoherenceStreamer(
   }
 
   private fun closeCamera() {
+    captureGeneration.incrementAndGet()
+    activeSessionPreviewSurface = null
     try {
       captureSession?.close()
     } catch (_: Exception) {}
@@ -1052,13 +1273,27 @@ internal class CoherenceStreamer(
       }
     }, "CoherenceTcpWriter-$clientId").apply { start() }
 
+    val supportedRes = querySupportedResolutions()
+    val resJsonArr = JSONArray().apply {
+      supportedRes.forEach { entry ->
+        put(JSONObject().apply {
+          put("width", entry["width"] ?: 1280)
+          put("height", entry["height"] ?: 720)
+          put("fps", entry["fps"] ?: 30)
+        })
+      }
+    }
     val helloJson = JSONObject().apply {
       put("version", Protocol.PROTOCOL_VERSION)
       put("device_name", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
       put("token", JSONObject.NULL)
+      put("supported_resolutions", resJsonArr)
     }.toString().toByteArray(Charsets.UTF_8)
     enqueueControlPacket(Protocol.MSG_HELLO, nowUs(), helloJson)
     sendTelemetry()
+    if (audioEnabled) {
+      startAudioCapture()
+    }
     if (streaming.get()) {
       sendVideoConfig()
       requestIdr()
@@ -1199,11 +1434,138 @@ internal class CoherenceStreamer(
       put("width", streamWidth)
       put("height", streamHeight)
       put("fps", streamFps)
-      put("codec", "h264")
+      put("codec", videoCodec)
       put("rotation", currentStreamRotation)
       put("color_space", if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) "bt709" else "bt601")
     }.toString().toByteArray(Charsets.UTF_8)
     enqueueControlPacket(Protocol.MSG_VIDEO_CONFIG, nowUs(), cfgJson)
+  }
+
+  private fun sendAudioConfig() {
+    val cfgJson = JSONObject().apply {
+      put("sample_rate", 48000)
+      put("channels", 1)
+      put("codec", "pcm_s16le")
+      put("frame_samples", 960)
+    }.toString().toByteArray(Charsets.UTF_8)
+    enqueueControlPacket(Protocol.MSG_AUDIO_CONFIG, nowUs(), cfgJson)
+  }
+
+  @SuppressLint("MissingPermission")
+  @Synchronized
+  private fun startAudioCapture() {
+    if (audioRecording || !audioEnabled || clientOut == null) return
+    val hasPerm = ContextCompat.checkSelfPermission(
+      context,
+      Manifest.permission.RECORD_AUDIO
+    ) == PackageManager.PERMISSION_GRANTED
+    if (!hasPerm) return
+
+    val sampleRate = 48000
+    val frameSamples = 960 // 20 ms mono PCM16
+    val frameBytes = frameSamples * 2
+    val minBuf = AudioRecord.getMinBufferSize(
+      sampleRate,
+      AudioFormat.CHANNEL_IN_MONO,
+      AudioFormat.ENCODING_PCM_16BIT
+    )
+    val bufSize = maxOf(minBuf, frameBytes * 8)
+
+    val sourceInt = when (audioSourceMode) {
+      "voice_communication" -> MediaRecorder.AudioSource.VOICE_COMMUNICATION
+      "mic" -> MediaRecorder.AudioSource.MIC
+      else -> MediaRecorder.AudioSource.CAMCORDER
+    }
+
+    val recorder = try {
+      AudioRecord(
+        sourceInt,
+        sampleRate,
+        AudioFormat.CHANNEL_IN_MONO,
+        AudioFormat.ENCODING_PCM_16BIT,
+        bufSize
+      )
+    } catch (_: Exception) {
+      null
+    }
+
+    if (recorder == null || recorder.state != AudioRecord.STATE_INITIALIZED) {
+      try {
+        recorder?.release()
+      } catch (_: Exception) {}
+      emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress, "Microphone initialization failed")
+      return
+    }
+
+    if (audioSourceMode == "voice_communication") {
+      try {
+        if (AcousticEchoCanceler.isAvailable()) {
+          aec = AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true }
+        }
+        if (NoiseSuppressor.isAvailable()) {
+          ns = NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
+        }
+      } catch (_: Exception) {}
+    }
+
+    audioRecord = recorder
+    audioRecording = true
+    sendAudioConfig()
+
+    try {
+      recorder.startRecording()
+    } catch (_: Exception) {
+      stopAudioCapture()
+      return
+    }
+
+    audioThread = Thread({
+      val pcm = ByteArray(frameBytes)
+      while (audioRecording && listening.get() && clientOut != null) {
+        var offset = 0
+        while (offset < frameBytes && audioRecording) {
+          val read = recorder.read(pcm, offset, frameBytes - offset)
+          if (read <= 0) {
+            break
+          }
+          offset += read
+        }
+        if (offset == frameBytes && audioRecording) {
+          enqueueAudioPacket(nowUs(), pcm.copyOf())
+        } else if (offset <= 0) {
+          try {
+            Thread.sleep(5)
+          } catch (_: InterruptedException) {
+            break
+          }
+        }
+      }
+    }, "CoherenceAudioCapture").apply {
+      priority = Thread.MAX_PRIORITY
+      start()
+    }
+  }
+
+  @Synchronized
+  private fun stopAudioCapture() {
+    audioRecording = false
+    try {
+      audioRecord?.stop()
+    } catch (_: Exception) {}
+    try {
+      aec?.release()
+    } catch (_: Exception) {}
+    aec = null
+    try {
+      ns?.release()
+    } catch (_: Exception) {}
+    ns = null
+    try {
+      audioRecord?.release()
+    } catch (_: Exception) {}
+    audioRecord = null
+    audioThread?.interrupt()
+    audioThread = null
   }
 
   private fun handleControlJson(jsonStr: String) {
@@ -1234,6 +1596,9 @@ internal class CoherenceStreamer(
           val br = obj.optInt("bitrate_bps", streamBitrate)
           setQuality(w, h, f, br)
         }
+        "set_audio" -> setAudioEnabled(obj.optBoolean("enabled", false))
+        "set_audio_source" -> setAudioSource(obj.optString("source", "camcorder"))
+        "set_codec" -> setCodec(obj.optString("codec", "h264"))
       }
     } catch (_: Exception) {}
   }
@@ -1248,7 +1613,16 @@ internal class CoherenceStreamer(
     }
   }
 
+  private fun enqueueAudioPacket(tsUs: Long, payload: ByteArray) {
+    if (clientOut == null) return
+    // Never displace video keyframes or control commands when socket buffers fill.
+    if (sendQueue.remainingCapacity() < 4) return
+    val bytes = Protocol.encodePacket(Protocol.MSG_AUDIO_FRAME, 0, tsUs, payload)
+    sendQueue.offer(OutboundPacket(isVideo = false, isKeyFrame = false, bytes = bytes))
+  }
+
   private fun closeClient() {
+    stopAudioCapture()
     synchronized(clientLock) {
       clientOut = null
       sendQueue.clear()
@@ -1319,6 +1693,11 @@ internal class CoherenceStreamer(
         put("exposure_min", exposureMin)
         put("exposure_max", exposureMax)
         put("orientation_lock", orientationLock)
+        put("audio_enabled", audioEnabled)
+        put("audio_source", audioSourceMode)
+        put("codec", videoCodec)
+        put("wifi_ip", getLocalIpAddress() ?: JSONObject.NULL)
+        put("wifi_port", streamPort)
       }.toString().toByteArray(Charsets.UTF_8)
       enqueueControlPacket(Protocol.MSG_TELEMETRY, nowUs(), json)
     } catch (_: Exception) {}
@@ -1350,6 +1729,11 @@ internal class CoherenceStreamer(
       "bitrate" to streamBitrate,
       "activeLens" to activeFacing,
       "mirror" to mirrorEnabled,
+      "audioEnabled" to audioEnabled,
+      "audioSource" to audioSourceMode,
+      "codec" to videoCodec,
+      "hevcSupported" to isHevcSupported(),
+      "supportedResolutions" to querySupportedResolutions(),
       "rotationOffset" to rotationOffset,
       "orientationLock" to orientationLock,
       "zoomRatio" to zoomRatio.toDouble(),
@@ -1360,6 +1744,65 @@ internal class CoherenceStreamer(
       "thermalWarning" to isThermallyThrottled(),
       "authPin" to authPin,
       "error" to error
+    )
+  }
+
+  fun pairWithDesktop(payloadUri: String): Map<String, Any> {
+    val uri = Uri.parse(payloadUri)
+    if (uri.scheme != "coherence" || uri.host != "pair") {
+      throw IllegalArgumentException("Unrecognized QR code")
+    }
+    val hosts = uri.getQueryParameter("hosts")
+      ?.split(",")
+      ?.map { it.trim() }
+      ?.filter { it.isNotEmpty() }
+      .orEmpty()
+    val port = uri.getQueryParameter("port")?.toIntOrNull()
+      ?: throw IllegalArgumentException("QR code missing desktop port")
+    val token = uri.getQueryParameter("token")?.trim()?.takeIf { it.isNotEmpty() }
+      ?: throw IllegalArgumentException("QR code missing pairing token")
+    if (hosts.isEmpty()) {
+      throw IllegalArgumentException("QR code contains no desktop IP addresses")
+    }
+
+    if (!listening.get()) {
+      startListening(streamPort)
+    }
+
+    val payloadJson = org.json.JSONObject().apply {
+      put("token", token)
+      put("ip", getLocalIpAddress() ?: "")
+      put("port", streamPort)
+      put("pin", authPin ?: "")
+      put("device_name", android.os.Build.MODEL ?: "Android")
+    }.toString() + "\n"
+    val payloadBytes = payloadJson.toByteArray(Charsets.UTF_8)
+
+    var lastError: String? = null
+    for (host in hosts) {
+      val sock = Socket()
+      try {
+        sock.connect(InetSocketAddress(host, port), 1500)
+        sock.soTimeout = 3000
+        sock.getOutputStream().write(payloadBytes)
+        sock.getOutputStream().flush()
+        val line = sock.getInputStream().bufferedReader().readLine() ?: ""
+        val ack = org.json.JSONObject(line)
+        if (ack.optBoolean("ok", false)) {
+          return mapOf("host" to host, "port" to port)
+        }
+        lastError = ack.optString("error", "Pairing rejected")
+      } catch (e: Exception) {
+        lastError = e.message ?: "Connection failed"
+      } finally {
+        try {
+          sock.close()
+        } catch (_: Exception) {}
+      }
+    }
+
+    throw IllegalStateException(
+      "Could not reach desktop (${hosts.joinToString()}): ${lastError ?: "timeout"}"
     )
   }
 
