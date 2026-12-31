@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { StatusBar } from "expo-status-bar";
 import {
+  AccessibilityInfo,
   Animated,
   AppState,
   Easing,
@@ -244,6 +245,86 @@ export default function App() {
   const shutterScale = useRef(new Animated.Value(1)).current;
   const tabThumbX = useRef(new Animated.Value(0)).current;
   const settingsReveal = useRef(new Animated.Value(0)).current;
+  const [splashMounted, setSplashMounted] = useState(true);
+  const [splashExiting, setSplashExiting] = useState(false);
+  const splashOpacity = useRef(new Animated.Value(1)).current;
+  const splashLockupOpacity = useRef(new Animated.Value(0)).current;
+  const splashLockupScale = useRef(new Animated.Value(0.95)).current;
+
+  useEffect(() => {
+    let cancelled = false;
+    let exitTimer: ReturnType<typeof setTimeout> | null = null;
+    let enterAnim: Animated.CompositeAnimation | null = null;
+    let exitAnim: Animated.CompositeAnimation | null = null;
+
+    const runSplash = async () => {
+      const reduced = await AccessibilityInfo.isReduceMotionEnabled().catch(() => false);
+      if (cancelled) return;
+
+      if (reduced) {
+        splashLockupScale.setValue(1);
+        enterAnim = Animated.timing(splashLockupOpacity, {
+          toValue: 1,
+          duration: 180,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        });
+      } else {
+        enterAnim = Animated.parallel([
+          Animated.timing(splashLockupOpacity, {
+            toValue: 1,
+            duration: 280,
+            easing: Easing.out(Easing.cubic),
+            useNativeDriver: true,
+          }),
+          Animated.timing(splashLockupScale, {
+            toValue: 1,
+            duration: 300,
+            easing: Easing.out(Easing.cubic),
+            useNativeDriver: true,
+          }),
+        ]);
+      }
+      enterAnim.start();
+
+      exitTimer = setTimeout(() => {
+        if (cancelled) return;
+        setSplashExiting(true);
+        exitAnim = Animated.parallel([
+          Animated.timing(splashOpacity, {
+            toValue: 0,
+            duration: 220,
+            easing: Easing.out(Easing.cubic),
+            useNativeDriver: true,
+          }),
+          ...(reduced
+            ? []
+            : [
+                Animated.timing(splashLockupScale, {
+                  toValue: 0.985,
+                  duration: 220,
+                  easing: Easing.out(Easing.cubic),
+                  useNativeDriver: true,
+                }),
+              ]),
+        ]);
+        exitAnim.start(({ finished }) => {
+          if (finished && !cancelled) {
+            setSplashMounted(false);
+          }
+        });
+      }, 520);
+    };
+
+    void runSplash();
+
+    return () => {
+      cancelled = true;
+      if (exitTimer) clearTimeout(exitTimer);
+      enterAnim?.stop();
+      exitAnim?.stop();
+    };
+  }, [splashLockupOpacity, splashLockupScale, splashOpacity]);
 
   const refreshInsets = useCallback(() => {
     if (!CoherenceStream) return;
@@ -1870,6 +1951,31 @@ export default function App() {
         )}
       </View>
       <StatusBar style="dark" />
+      {splashMounted && (
+        <Animated.View
+          pointerEvents={splashExiting ? "none" : "auto"}
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          style={[styles.splashOverlay, { opacity: splashOpacity }]}
+        >
+          <Animated.View
+            style={[
+              styles.splashLockup,
+              {
+                opacity: splashLockupOpacity,
+                transform: [{ scale: splashLockupScale }],
+              },
+            ]}
+          >
+            <Image
+              source={logoSource}
+              style={styles.splashLogo}
+              resizeMode="contain"
+            />
+            <Text style={styles.splashWordmark}>Coherence</Text>
+          </Animated.View>
+        </Animated.View>
+      )}
     </View>
   );
 }
@@ -2547,5 +2653,31 @@ const styles = StyleSheet.create({
     color: colors.overlay.oledDimText,
     fontSize: 12,
     fontVariant: ["tabular-nums"],
+  },
+  splashOverlay: {
+    position: "absolute",
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 999,
+    backgroundColor: colors.bg.canvas,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  splashLockup: {
+    alignItems: "center",
+    gap: 14,
+  },
+  splashLogo: {
+    width: 72,
+    height: 72,
+  },
+  splashWordmark: {
+    fontSize: 22,
+    fontWeight: "600",
+    lineHeight: 26,
+    letterSpacing: -0.55,
+    color: colors.ink.primary,
   },
 });

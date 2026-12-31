@@ -1952,8 +1952,40 @@ function App() {
       (errorText && errorText.toLowerCase().includes("pin"))
   );
 
+  const [splashExiting, setSplashExiting] = useState(false);
+  const [splashMounted, setSplashMounted] = useState(true);
+
+  useEffect(() => {
+    const exitTimer = window.setTimeout(() => {
+      setSplashExiting(true);
+    }, 520);
+    const unmountTimer = window.setTimeout(() => {
+      setSplashMounted(false);
+    }, 820);
+    return () => {
+      window.clearTimeout(exitTimer);
+      window.clearTimeout(unmountTimer);
+    };
+  }, []);
+
   return (
     <main className="workspace">
+      {splashMounted && (
+        <div
+          className={`app-splash${splashExiting ? " app-splash--exiting" : ""}`}
+          aria-hidden="true"
+          onTransitionEnd={(e) => {
+            if (splashExiting && e.target === e.currentTarget && e.propertyName === "opacity") {
+              setSplashMounted(false);
+            }
+          }}
+        >
+          <div className="app-splash-lockup">
+            <CoherenceLogo size={72} />
+            <span className="app-splash-wordmark">Coherence</span>
+          </div>
+        </div>
+      )}
       <header className="topbar">
         <div className="brand">
           <CoherenceLogo size={22} />

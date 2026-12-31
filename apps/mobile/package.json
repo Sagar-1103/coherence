@@ -1,6 +1,7 @@
 {
   "name": "@coherence/mobile",
   "version": "1.0.0",
+  "license": "MIT",
   "main": "index.ts",
   "dependencies": {
     "@coherence/theme": "workspace:*",

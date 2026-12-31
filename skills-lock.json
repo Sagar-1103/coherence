@@ -1,5 +1,26 @@
 {
   "skills": {
+    "create-readme": {
+      "commit": "a76e5d427864407dd014a49602153da65083da3e",
+      "computedHash": "59e7a20cc6e183f31c0161a619b66f96d05656378c1cef886522b6845d33c953",
+      "skillPath": "skills/create-readme/SKILL.md",
+      "source": "github/awesome-copilot",
+      "sourceType": "github"
+    },
+    "oss-license-strategy": {
+      "commit": "2b1c9c90204bf3feafff44060962861984aa8a9a",
+      "computedHash": "b4ff599ef304900e636932521ab5fccf21346d53a4ec98ff42b21e09eae29def",
+      "skillPath": "skills/oss-license-strategy/SKILL.md",
+      "source": "samber/developer-relations-skills",
+      "sourceType": "github"
+    },
+    "readme-optimization": {
+      "commit": "2b1c9c90204bf3feafff44060962861984aa8a9a",
+      "computedHash": "ec3e32814dc730884e1888d471dd663dbe35791963f16b04390530fd4f6e30db",
+      "skillPath": "skills/readme-optimization/SKILL.md",
+      "source": "samber/developer-relations-skills",
+      "sourceType": "github"
+    },
     "security-audit": {
       "commit": "ff8913ca900023b4b50b7d0db54fb9c321d7d29f",
       "computedHash": "df23e2827245d1e3128c698319ab88fbda0837053ba5d91ef08df8e4bb3211f7",
