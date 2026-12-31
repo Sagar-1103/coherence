@@ -1,9 +1,11 @@
 package expo.modules.coherencestream
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -12,6 +14,7 @@ import android.hardware.camera2.CaptureRequest
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
@@ -22,11 +25,15 @@ import android.os.SystemClock
 import android.util.Range
 import android.view.OrientationEventListener
 import android.view.Surface
+import androidx.core.content.ContextCompat
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
@@ -36,7 +43,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 internal class CoherenceStreamer(
   private val context: Context,
-  private val onStatus: (Map<String, Any?>) -> Unit
+  private val onStatus: (Map<String, Any?>) -> Unit,
+  private val onPermissionRequired: (Map<String, Any?>) -> Unit
 ) {
   private data class OutboundPacket(
     val isVideo: Boolean,
@@ -44,12 +52,16 @@ internal class CoherenceStreamer(
     val bytes: ByteArray
   )
 
-  private val running = AtomicBoolean(false)
+  private val listening = AtomicBoolean(false)
+  private val streaming = AtomicBoolean(false)
   private var serverSocket: ServerSocket? = null
+  private var discoverySocket: DatagramSocket? = null
   private var acceptThread: Thread? = null
+  private var discoveryThread: Thread? = null
   private var encoderThread: Thread? = null
   private var telemetryThread: Thread? = null
   private var writerThread: Thread? = null
+  private var multicastLock: WifiManager.MulticastLock? = null
 
   private var cameraThread: HandlerThread? = null
   private var cameraHandler: Handler? = null
@@ -76,6 +88,8 @@ internal class CoherenceStreamer(
   private var streamPort = Protocol.DEFAULT_PORT
   private var activeFacing = "back"
   private var torchEnabled = false
+  @Volatile private var mirrorEnabled = false
+  @Volatile private var rotationOffset = 0
   @Volatile private var currentSensorOrientation = 90
   @Volatile private var deviceRotationDegrees = 0
   @Volatile private var currentStreamRotation = 90
@@ -83,76 +97,184 @@ internal class CoherenceStreamer(
 
   fun setPreviewSurface(surface: Surface?) {
     previewSurface = surface
-    if (running.get()) {
+    if (streaming.get()) {
       cameraHandler?.post { restartCaptureSession() }
     }
   }
 
-  fun start(width: Int, height: Int, fps: Int, bitrate: Int, port: Int, facing: String) {
-    if (!running.compareAndSet(false, true)) {
-      stop()
-      running.set(true)
+  @Synchronized
+  fun startListening(port: Int = Protocol.DEFAULT_PORT) {
+    if (listening.get()) {
+      if (streamPort == port) {
+        emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
+        return
+      }
+      stopListening()
+    }
+
+    streamPort = port
+    listening.set(true)
+    acquireMulticastLock()
+    startServerSocket()
+    startDiscoveryResponder()
+    startTelemetryLoop()
+    emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
+  }
+
+  @Synchronized
+  fun stopListening() {
+    if (!listening.getAndSet(false)) {
+      return
+    }
+    closeClient()
+    try {
+      serverSocket?.close()
+    } catch (_: Exception) {}
+    serverSocket = null
+    try {
+      discoverySocket?.close()
+    } catch (_: Exception) {}
+    discoverySocket = null
+    stopStream()
+    try {
+      acceptThread?.join(300)
+    } catch (_: Exception) {}
+    acceptThread = null
+    try {
+      discoveryThread?.join(300)
+    } catch (_: Exception) {}
+    discoveryThread = null
+    try {
+      telemetryThread?.interrupt()
+      telemetryThread?.join(300)
+    } catch (_: Exception) {}
+    telemetryThread = null
+    releaseMulticastLock()
+
+    emitStatus("idle", null)
+  }
+
+  @Synchronized
+  fun disconnectClient() {
+    if (clientSocket == null) return
+    stopStream()
+    closeClient()
+    if (listening.get()) {
+      emitStatus(currentState(), null)
+    }
+  }
+
+  @Synchronized
+  fun startStream(
+    width: Int = streamWidth,
+    height: Int = streamHeight,
+    fps: Int = streamFps,
+    bitrate: Int = streamBitrate,
+    facing: String = activeFacing
+  ) {
+    if (!listening.get()) {
+      startListening(streamPort)
+    }
+
+    if (clientSocket == null) {
+      emitStatus(currentState(), null, "Connect a desktop device first")
+      return
+    }
+
+    val hasCameraPerm = ContextCompat.checkSelfPermission(
+      context,
+      Manifest.permission.CAMERA
+    ) == PackageManager.PERMISSION_GRANTED
+    if (!hasCameraPerm) {
+      onPermissionRequired(
+        mapOf(
+          "width" to width,
+          "height" to height,
+          "fps" to fps,
+          "bitrate" to bitrate,
+          "facing" to facing
+        )
+      )
+      return
+    }
+
+    if (streaming.get()) {
+      if (facing != activeFacing) {
+        switchCamera(facing)
+      }
+      if (width != streamWidth || height != streamHeight || fps != streamFps || bitrate != streamBitrate) {
+        setQuality(width, height, fps, bitrate)
+      }
+      sendTelemetry()
+      emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
+      return
     }
 
     streamWidth = width
     streamHeight = height
     streamFps = fps
     streamBitrate = bitrate
-    streamPort = port
     activeFacing = facing
     torchEnabled = false
     spsPpsConfig = null
     dropUntilIdr = false
-    sendQueue.clear()
+    sendQueue.removeIf { it.isVideo }
+    streaming.set(true)
 
     acquireWakeLock()
     startOrientationListener()
     startCameraThread()
     startMediaCodec()
+    updateComputedRotation(sendIfChanged = false)
     openCamera(activeFacing)
-    startServerSocket()
-    startTelemetryLoop()
+    sendVideoConfig()
+    sendTelemetry()
 
-    emitStatus("listening", null)
+    emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
   }
 
-  fun stop() {
-    if (!running.getAndSet(false)) {
+  @Synchronized
+  fun stopStream() {
+    if (!streaming.getAndSet(false)) {
       return
     }
+    torchEnabled = false
     stopOrientationListener()
-    closeClient()
-    try {
-      serverSocket?.close()
-    } catch (_: Exception) {}
-    serverSocket = null
-
     closeCamera()
     stopMediaCodec()
     stopCameraThread()
     releaseWakeLock()
-    sendQueue.clear()
+    spsPpsConfig = null
+    dropUntilIdr = false
+    sendQueue.removeIf { it.isVideo }
 
-    emitStatus("idle", null)
+    if (clientSocket != null) {
+      sendTelemetry()
+    }
+    emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
   }
 
   fun switchCamera(facing: String?) {
-    if (!running.get()) return
     activeFacing = when (facing?.lowercase()) {
       "front" -> "front"
       "back" -> "back"
       else -> if (activeFacing == "back") "front" else "back"
     }
     torchEnabled = false
-    cameraHandler?.post {
-      closeCamera()
-      openCamera(activeFacing)
+    if (streaming.get()) {
+      cameraHandler?.post {
+        closeCamera()
+        openCamera(activeFacing)
+      }
     }
-    emitStatus(if (clientSocket != null) "connected" else "listening", clientSocket?.inetAddress?.hostAddress)
+    if (clientSocket != null) {
+      sendTelemetry()
+    }
+    emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
   }
 
   fun setTorch(enabled: Boolean) {
-    if (!running.get() || activeFacing == "front") return
+    if (!streaming.get() || activeFacing == "front") return
     torchEnabled = enabled
     cameraHandler?.post {
       try {
@@ -168,8 +290,32 @@ internal class CoherenceStreamer(
     }
   }
 
+  fun setMirror(enabled: Boolean) {
+    mirrorEnabled = enabled
+    if (clientSocket != null) {
+      sendTelemetry()
+    }
+    emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
+  }
+
+  fun setRotationOffset(degrees: Int) {
+    rotationOffset = ((degrees % 360) + 360) % 360
+    updateComputedRotation(sendIfChanged = streaming.get())
+    if (clientSocket != null) {
+      sendTelemetry()
+    }
+    emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
+  }
+
   fun setQuality(width: Int, height: Int, fps: Int, bitrateBps: Int) {
-    if (!running.get()) return
+    if (!streaming.get()) {
+      streamWidth = width
+      streamHeight = height
+      streamFps = fps
+      streamBitrate = bitrateBps
+      emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
+      return
+    }
     if (width == streamWidth && height == streamHeight && fps == streamFps) {
       streamBitrate = bitrateBps
       try {
@@ -179,6 +325,7 @@ internal class CoherenceStreamer(
         mediaCodec?.setParameters(params)
         requestIdr()
       } catch (_: Exception) {}
+      emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
       return
     }
 
@@ -187,7 +334,7 @@ internal class CoherenceStreamer(
     streamFps = fps
     streamBitrate = bitrateBps
     spsPpsConfig = null
-    sendQueue.clear()
+    sendQueue.removeIf { it.isVideo }
 
     cameraHandler?.post {
       closeCamera()
@@ -196,7 +343,7 @@ internal class CoherenceStreamer(
       openCamera(activeFacing)
       sendVideoConfig()
     }
-    emitStatus(if (clientSocket != null) "connected" else "listening", clientSocket?.inetAddress?.hostAddress)
+    emitStatus(currentState(), clientSocket?.inetAddress?.hostAddress)
   }
 
   fun requestIdr() {
@@ -210,19 +357,90 @@ internal class CoherenceStreamer(
 
   fun getLocalIpAddress(): String? {
     return try {
+      var fallbackIp: String? = null
       val interfaces = NetworkInterface.getNetworkInterfaces()
       for (iface in interfaces) {
         if (!iface.isUp || iface.isLoopback) continue
+        val isWifi = iface.name.startsWith("wlan") || iface.name.startsWith("ap")
         for (addr in iface.inetAddresses) {
           if (addr is Inet4Address && !addr.isLoopbackAddress) {
-            return addr.hostAddress
+            val host = addr.hostAddress ?: continue
+            if (isWifi) return host
+            if (fallbackIp == null && addr.isSiteLocalAddress) {
+              fallbackIp = host
+            } else if (fallbackIp == null) {
+              fallbackIp = host
+            }
           }
         }
       }
-      null
+      fallbackIp
     } catch (_: Exception) {
       null
     }
+  }
+
+  private fun acquireMulticastLock() {
+    try {
+      val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+      multicastLock = wifi.createMulticastLock("Coherence::DiscoveryLock").apply {
+        setReferenceCounted(false)
+        acquire()
+      }
+    } catch (_: Exception) {}
+  }
+
+  private fun releaseMulticastLock() {
+    try {
+      if (multicastLock?.isHeld == true) {
+        multicastLock?.release()
+      }
+    } catch (_: Exception) {}
+    multicastLock = null
+  }
+
+  private fun startDiscoveryResponder() {
+    discoveryThread = Thread({
+      try {
+        val sock = DatagramSocket(null).apply {
+          reuseAddress = true
+          broadcast = true
+          bind(InetSocketAddress(Protocol.DISCOVERY_PORT))
+        }
+        discoverySocket = sock
+        val buf = ByteArray(512)
+        val pkt = DatagramPacket(buf, buf.size)
+        while (listening.get()) {
+          try {
+            pkt.length = buf.size
+            sock.receive(pkt)
+          } catch (_: Exception) {
+            break
+          }
+          val msg = String(pkt.data, pkt.offset, pkt.length, Charsets.UTF_8)
+          if (!msg.startsWith(Protocol.DISCOVERY_PROBE)) {
+            continue
+          }
+          try {
+            val (pct, charging) = readBatterySnapshot()
+            val replyBytes = JSONObject().apply {
+              put("magic", Protocol.DISCOVERY_MAGIC)
+              put("version", Protocol.PROTOCOL_VERSION)
+              put("device_name", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+              put("ip", getLocalIpAddress() ?: JSONObject.NULL)
+              put("port", streamPort)
+              put("active_lens", activeFacing)
+              put("battery_percent", pct ?: JSONObject.NULL)
+              put("charging", charging)
+              put("streaming", streaming.get())
+              put("connected", clientSocket != null)
+            }.toString().toByteArray(Charsets.UTF_8)
+            val reply = DatagramPacket(replyBytes, replyBytes.size, pkt.address, pkt.port)
+            sock.send(reply)
+          } catch (_: Exception) {}
+        }
+      } catch (_: Exception) {}
+    }, "CoherenceDiscovery").apply { start() }
   }
 
   private fun acquireWakeLock() {
@@ -325,7 +543,7 @@ internal class CoherenceStreamer(
 
   private fun drainEncoder(codec: MediaCodec) {
     val info = MediaCodec.BufferInfo()
-    while (running.get()) {
+    while (streaming.get()) {
       val index = try {
         codec.dequeueOutputBuffer(info, 10_000)
       } catch (_: Exception) {
@@ -426,6 +644,10 @@ internal class CoherenceStreamer(
     try {
       manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
         override fun onOpened(device: CameraDevice) {
+          if (!streaming.get()) {
+            device.close()
+            return
+          }
           cameraDevice = device
           startCaptureSession(device, bestRange)
         }
@@ -483,7 +705,7 @@ internal class CoherenceStreamer(
       @Suppress("DEPRECATION")
       device.createCaptureSession(surfaces, object : CameraCaptureSession.StateCallback() {
         override fun onConfigured(session: CameraCaptureSession) {
-          if (!running.get()) return
+          if (!streaming.get()) return
           captureSession = session
           try {
             session.setRepeatingRequest(builder.build(), null, cameraHandler)
@@ -517,7 +739,7 @@ internal class CoherenceStreamer(
       try {
         val srv = ServerSocket(streamPort).apply { reuseAddress = true }
         serverSocket = srv
-        while (running.get()) {
+        while (listening.get()) {
           val sock = try {
             srv.accept()
           } catch (_: Exception) {
@@ -526,7 +748,8 @@ internal class CoherenceStreamer(
           handleClient(sock)
         }
       } catch (e: Exception) {
-        if (running.get()) {
+        if (listening.get()) {
+          listening.set(false)
           emitStatus("error", null, e.message ?: "Server socket error")
         }
       }
@@ -546,11 +769,11 @@ internal class CoherenceStreamer(
     }
 
     val remoteIp = sock.inetAddress?.hostAddress
-    emitStatus("connected", remoteIp)
+    emitStatus(currentState(), remoteIp)
 
     writerThread = Thread({
       try {
-        while (running.get() && clientOut === out) {
+        while (listening.get() && clientOut === out) {
           val pkt = sendQueue.poll(100, TimeUnit.MILLISECONDS) ?: continue
           out.write(pkt.bytes)
         }
@@ -565,12 +788,15 @@ internal class CoherenceStreamer(
       put("token", JSONObject.NULL)
     }.toString().toByteArray(Charsets.UTF_8)
     enqueueControlPacket(Protocol.MSG_HELLO, nowUs(), helloJson)
-    sendVideoConfig()
-    requestIdr()
+    sendTelemetry()
+    if (streaming.get()) {
+      sendVideoConfig()
+      requestIdr()
+    }
 
     try {
       val input = DataInputStream(BufferedInputStream(sock.getInputStream()))
-      while (running.get()) {
+      while (listening.get()) {
         val pkt = Protocol.readPacket(input) ?: break
         when (pkt.type) {
           Protocol.MSG_PING -> {
@@ -584,8 +810,12 @@ internal class CoherenceStreamer(
     } catch (_: Exception) {
     } finally {
       closeClient()
-      if (running.get()) {
-        emitStatus("listening", null)
+      if (listening.get()) {
+        if (streaming.get()) {
+          stopStream()
+        } else {
+          emitStatus(currentState(), null)
+        }
       }
     }
   }
@@ -620,11 +850,12 @@ internal class CoherenceStreamer(
   }
 
   private fun updateComputedRotation(sendIfChanged: Boolean) {
-    val next = if (activeFacing == "front") {
+    val base = if (activeFacing == "front") {
       (currentSensorOrientation + deviceRotationDegrees) % 360
     } else {
       (currentSensorOrientation - deviceRotationDegrees + 360) % 360
     }
+    val next = (base + rotationOffset) % 360
     if (next != currentStreamRotation) {
       currentStreamRotation = next
       if (sendIfChanged && clientOut != null) {
@@ -648,9 +879,19 @@ internal class CoherenceStreamer(
     try {
       val obj = JSONObject(jsonStr)
       when (obj.optString("cmd")) {
+        "start_stream" -> {
+          val w = obj.optInt("width", streamWidth)
+          val h = obj.optInt("height", streamHeight)
+          val f = obj.optInt("fps", streamFps)
+          val br = obj.optInt("bitrate_bps", streamBitrate)
+          startStream(width = w, height = h, fps = f, bitrate = br, facing = activeFacing)
+        }
+        "stop_stream" -> stopStream()
         "request_idr" -> requestIdr()
         "switch_camera" -> switchCamera(if (obj.isNull("facing")) null else obj.optString("facing"))
         "set_torch" -> setTorch(obj.optBoolean("enabled", false))
+        "set_mirror" -> setMirror(obj.optBoolean("enabled", false))
+        "set_rotation" -> setRotationOffset(obj.optInt("degrees", 0))
         "set_quality" -> {
           val w = obj.optInt("width", streamWidth)
           val h = obj.optInt("height", streamHeight)
@@ -685,7 +926,7 @@ internal class CoherenceStreamer(
 
   private fun startTelemetryLoop() {
     telemetryThread = Thread({
-      while (running.get()) {
+      while (listening.get()) {
         if (clientSocket != null) {
           sendTelemetry()
         }
@@ -698,21 +939,34 @@ internal class CoherenceStreamer(
     }, "CoherenceTelemetry").apply { start() }
   }
 
-  private fun sendTelemetry() {
-    try {
+  private fun readBatterySnapshot(): Pair<Int?, Boolean> {
+    return try {
       val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
       val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
       val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
       val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
       val pct = if (level >= 0 && scale > 0) (level * 100) / scale else null
-      val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+      val charging =
+        status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
+      pct to charging
+    } catch (_: Exception) {
+      null to false
+    }
+  }
 
+  private fun sendTelemetry() {
+    try {
+      val (pct, charging) = readBatterySnapshot()
+      val isStreaming = streaming.get()
       val json = JSONObject().apply {
         put("battery_percent", pct ?: JSONObject.NULL)
         put("charging", charging)
         put("thermal_warning", false)
         put("active_lens", activeFacing)
-        put("actual_fps", streamFps.toDouble())
+        put("actual_fps", if (isStreaming) streamFps.toDouble() else 0.0)
+        put("streaming", isStreaming)
+        put("mirror", mirrorEnabled)
+        put("rotation_offset", rotationOffset)
       }.toString().toByteArray(Charsets.UTF_8)
       enqueueControlPacket(Protocol.MSG_TELEMETRY, nowUs(), json)
     } catch (_: Exception) {}
@@ -720,17 +974,28 @@ internal class CoherenceStreamer(
 
   private fun nowUs(): Long = SystemClock.elapsedRealtimeNanos() / 1000L
 
+  private fun currentState(): String = when {
+    streaming.get() -> "streaming"
+    clientSocket != null -> "connected"
+    listening.get() -> "listening"
+    else -> "idle"
+  }
+
   private fun emitStatus(state: String, clientIp: String?, error: String? = null) {
     onStatus(
       mapOf(
         "state" to state,
+        "streaming" to streaming.get(),
         "clientIp" to clientIp,
         "localIp" to getLocalIpAddress(),
         "port" to streamPort,
         "width" to streamWidth,
         "height" to streamHeight,
         "fps" to streamFps,
+        "bitrate" to streamBitrate,
         "activeLens" to activeFacing,
+        "mirror" to mirrorEnabled,
+        "rotationOffset" to rotationOffset,
         "error" to error
       )
     )

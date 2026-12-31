@@ -11,25 +11,48 @@ export interface StreamOptions {
 }
 
 export interface StreamStatus {
-  state: "idle" | "listening" | "connected" | "error";
+  state: "idle" | "listening" | "connected" | "streaming" | "error";
+  streaming?: boolean;
   clientIp?: string | null;
   localIp?: string | null;
   port: number;
   width: number;
   height: number;
   fps: number;
+  bitrate?: number;
   activeLens: "front" | "back";
+  mirror?: boolean;
+  rotationOffset?: number;
   error?: string | null;
 }
 
+export interface StreamPermissionRequest {
+  width: number;
+  height: number;
+  fps: number;
+  bitrate: number;
+  facing: "front" | "back";
+}
+
 interface CoherenceStreamNativeModule {
-  startServer(options?: StreamOptions): Promise<void>;
-  stopServer(): Promise<void>;
+  startListening(port?: number): Promise<void>;
+  stopListening(): Promise<void>;
+  disconnectClient(): Promise<void>;
+  startStream(options?: StreamOptions): Promise<void>;
+  stopStream(): Promise<void>;
   switchCamera(facing?: string): Promise<void>;
   setTorch(enabled: boolean): Promise<void>;
+  setMirror(enabled: boolean): Promise<void>;
+  setRotationOffset(degrees: number): Promise<void>;
   requestIdr(): Promise<void>;
+  setQuality(options?: StreamOptions): Promise<void>;
   getLocalIpAddress(): string | null;
+  getSystemInsets(): { top: number; bottom: number };
   addListener(eventName: "onStatusChange", listener: (status: StreamStatus) => void): { remove: () => void };
+  addListener(
+    eventName: "onPermissionRequired",
+    listener: (req: StreamPermissionRequest) => void
+  ): { remove: () => void };
 }
 
 export const CoherenceStream =
@@ -37,6 +60,7 @@ export const CoherenceStream =
 
 export interface CoherencePreviewProps extends ViewProps {
   active?: boolean;
+  mirrored?: boolean;
 }
 
 export const CoherencePreviewView = CoherenceStream

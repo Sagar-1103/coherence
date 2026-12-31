@@ -1,6 +1,9 @@
 pub mod adb;
 pub mod decoder;
+pub mod discovery;
 pub mod session;
+
+pub use discovery::{discover_wifi_devices, DiscoveredDevice};
 
 use std::sync::Arc;
 use serde::{Deserialize, Serialize};
@@ -50,6 +53,7 @@ pub enum ConnectionStatus {
 pub struct StreamStats {
     pub device_name: Option<String>,
     pub transport: Option<TransportMode>,
+    pub streaming: bool,
     pub width: u32,
     pub height: u32,
     pub fps: f32,
@@ -58,6 +62,8 @@ pub struct StreamStats {
     pub battery_percent: Option<u8>,
     pub charging: Option<bool>,
     pub active_lens: Option<String>,
+    pub mirror: bool,
+    pub rotation_offset: u16,
 }
 
 /// Trait implemented by output consumers (desktop preview, Windows virtual camera, etc.).

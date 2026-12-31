@@ -8,6 +8,9 @@ import java.nio.ByteOrder
 
 internal object Protocol {
   const val DEFAULT_PORT = 47470
+  const val DISCOVERY_PORT = 47471
+  const val DISCOVERY_PROBE = "CHRC_DISCOVER_V1"
+  const val DISCOVERY_MAGIC = "CHRC_HERE"
   const val HEADER_SIZE = 18
   const val MAGIC_BYTES_INT = 0x43485243 // "CHRC"
   const val PROTOCOL_VERSION = 1

@@ -1,12 +1,13 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { StatusBar } from "expo-status-bar";
 import {
   Animated,
+  Easing,
   Image,
   PermissionsAndroid,
   Platform,
   Pressable,
-  SafeAreaView,
+  ScrollView,
   StatusBar as RNStatusBar,
   StyleSheet,
   Text,
@@ -28,62 +29,268 @@ import {
 
 const logoSource = require("./assets/coherence-logo.png");
 
+type MobileTab = "camera" | "settings";
+
+interface VideoConfigState {
+  width: number;
+  height: number;
+  fps: number;
+  bitrate: number;
+}
+
+const VIDEO_PRESETS: ReadonlyArray<{
+  id: string;
+  label: string;
+  subtitle: string;
+  config: VideoConfigState;
+}> = [
+  {
+    id: "smooth",
+    label: "720p Smooth",
+    subtitle: "1280×720 · 30 fps · 2.5 Mbps",
+    config: { width: 1280, height: 720, fps: 30, bitrate: 2_500_000 },
+  },
+  {
+    id: "balanced",
+    label: "720p Sharp",
+    subtitle: "1280×720 · 30 fps · 4.0 Mbps",
+    config: { width: 1280, height: 720, fps: 30, bitrate: 4_000_000 },
+  },
+  {
+    id: "smooth60",
+    label: "720p 60fps",
+    subtitle: "1280×720 · 60 fps · 4.5 Mbps",
+    config: { width: 1280, height: 720, fps: 60, bitrate: 4_500_000 },
+  },
+  {
+    id: "hd",
+    label: "1080p HD",
+    subtitle: "1920×1080 · 30 fps · 6.0 Mbps",
+    config: { width: 1920, height: 1080, fps: 30, bitrate: 6_000_000 },
+  },
+];
+
 function FlipGlyph({ color }: { color: string }) {
   return (
-    <View style={glyphStyles.box}>
-      <View style={[glyphStyles.arcTop, { borderColor: color }]} />
-      <View style={[glyphStyles.arcBottom, { borderColor: color }]} />
+    <View style={glyphStyles.flipBox}>
+      <View style={[glyphStyles.flipArcTop, { borderColor: color }]} />
+      <View style={[glyphStyles.flipArrowRight, { borderLeftColor: color }]} />
+      <View style={[glyphStyles.flipDot, { backgroundColor: color }]} />
+      <View style={[glyphStyles.flipArcBottom, { borderColor: color }]} />
+      <View style={[glyphStyles.flipArrowLeft, { borderRightColor: color }]} />
+    </View>
+  );
+}
+
+function RotateGlyph({ color }: { color: string }) {
+  return (
+    <View style={glyphStyles.rotBox}>
+      <View style={[glyphStyles.rotFrame, { borderColor: color }]} />
+      <View style={[glyphStyles.rotCornerArm, { borderColor: color }]} />
+      <View style={[glyphStyles.rotArrowDown, { borderTopColor: color }]} />
+    </View>
+  );
+}
+
+function MirrorGlyph({ color }: { color: string }) {
+  return (
+    <View style={glyphStyles.mirrorBox}>
+      <View style={[glyphStyles.mirrorTriLeft, { borderLeftColor: color }]} />
+      <View style={[glyphStyles.mirrorAxis, { backgroundColor: color }]} />
+      <View style={[glyphStyles.mirrorTriRight, { borderRightColor: color }]} />
     </View>
   );
 }
 
 function TorchGlyph({ color, active }: { color: string; active: boolean }) {
   return (
-    <View style={glyphStyles.torchWrap}>
+    <View style={glyphStyles.boltWrap}>
       <View
         style={[
-          glyphStyles.torchHead,
-          { borderColor: color },
-          active && { backgroundColor: color },
+          glyphStyles.boltTop,
+          { borderBottomColor: color, opacity: active ? 1 : 0.9 },
         ]}
       />
-      <View style={[glyphStyles.torchStem, { backgroundColor: color }]} />
+      <View
+        style={[
+          glyphStyles.boltBottom,
+          { borderTopColor: color, opacity: active ? 1 : 0.9 },
+        ]}
+      />
     </View>
   );
 }
 
+function CameraTabGlyph({ color }: { color: string }) {
+  return (
+    <View style={glyphStyles.tabCamWrap}>
+      <View style={[glyphStyles.tabCamBump, { backgroundColor: color }]} />
+      <View style={[glyphStyles.tabCamBody, { borderColor: color }]}>
+        <View style={[glyphStyles.tabCamLens, { borderColor: color }]} />
+      </View>
+    </View>
+  );
+}
+
+function SlidersTabGlyph({ color }: { color: string }) {
+  return (
+    <View style={glyphStyles.slidersWrap}>
+      <View style={[glyphStyles.sliderLine, { backgroundColor: color }]}>
+        <View style={[glyphStyles.sliderKnobLeft, { backgroundColor: color }]} />
+      </View>
+      <View style={[glyphStyles.sliderLine, { backgroundColor: color }]}>
+        <View style={[glyphStyles.sliderKnobRight, { backgroundColor: color }]} />
+      </View>
+    </View>
+  );
+}
+
+const defaultTopInset =
+  Platform.OS === "android" ? (RNStatusBar.currentHeight ?? 24) : 44;
+const defaultBottomInset = Platform.OS === "android" ? 24 : 20;
+
 export default function App() {
+  const [activeTab, setActiveTab] = useState<MobileTab>("camera");
+  const [tabTrackWidth, setTabTrackWidth] = useState(0);
+  const [insets, setInsets] = useState(() => {
+    const nativeInsets = CoherenceStream?.getSystemInsets();
+    return {
+      top: Math.max(nativeInsets?.top ?? 0, defaultTopInset),
+      bottom: Math.max(nativeInsets?.bottom ?? 0, defaultBottomInset),
+    };
+  });
+  const [videoConfig, setVideoConfig] = useState<VideoConfigState>({
+    width: 1280,
+    height: 720,
+    fps: 30,
+    bitrate: 2_500_000,
+  });
   const [status, setStatus] = useState<StreamStatus>({
     state: "idle",
     port: 47470,
     width: 1280,
     height: 720,
     fps: 30,
+    bitrate: 2_500_000,
     activeLens: "back",
+    mirror: false,
+    rotationOffset: 0,
     localIp: CoherenceStream?.getLocalIpAddress() ?? null,
   });
+  const [mirror, setMirror] = useState(false);
+  const [rotationOffset, setRotationOffset] = useState(0);
   const [torchOn, setTorchOn] = useState(false);
   const [dimmed, setDimmed] = useState(false);
   const [permissionError, setPermissionError] = useState<string | null>(null);
+
   const lastTapRef = useRef(0);
   const shutterScale = useRef(new Animated.Value(1)).current;
+  const tabThumbX = useRef(new Animated.Value(0)).current;
+  const settingsReveal = useRef(new Animated.Value(0)).current;
+
+  const refreshInsets = useCallback(() => {
+    if (!CoherenceStream) return;
+    const next = CoherenceStream.getSystemInsets();
+    setInsets((prev) => {
+      const top = Math.max(next.top, defaultTopInset);
+      const bottom = Math.max(next.bottom, defaultBottomInset);
+      if (prev.top === top && prev.bottom === bottom) return prev;
+      return { top, bottom };
+    });
+  }, []);
 
   useEffect(() => {
-    if (!CoherenceStream) return;
-    const sub = CoherenceStream.addListener("onStatusChange", (next) => {
+    refreshInsets();
+    const raf = requestAnimationFrame(refreshInsets);
+
+    const stream = CoherenceStream;
+    if (!stream) {
+      return () => cancelAnimationFrame(raf);
+    }
+
+    const statusSub = stream.addListener("onStatusChange", (next) => {
       setStatus(next);
-      if (next.state === "idle") {
+      if (typeof next.mirror === "boolean") {
+        setMirror(next.mirror);
+      }
+      if (typeof next.rotationOffset === "number") {
+        setRotationOffset(next.rotationOffset);
+      }
+      if (next.width > 0 && next.height > 0 && next.fps > 0) {
+        setVideoConfig((prev) => ({
+          width: next.width,
+          height: next.height,
+          fps: next.fps,
+          bitrate: next.bitrate ?? prev.bitrate,
+        }));
+      }
+      if (next.state !== "streaming") {
         setTorchOn(false);
         setDimmed(false);
       }
     });
-    return () => {
-      sub.remove();
-      void CoherenceStream?.stopServer();
-    };
-  }, []);
 
-  const isStreaming = status.state === "listening" || status.state === "connected";
+    const permSub = stream.addListener(
+      "onPermissionRequired",
+      async (req) => {
+        setPermissionError(null);
+        if (Platform.OS === "android") {
+          const granted = await PermissionsAndroid.request(
+            PermissionsAndroid.PERMISSIONS.CAMERA
+          );
+          if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
+            setPermissionError("Camera permission is required to stream.");
+            return;
+          }
+        }
+        await stream.startStream({
+          width: req.width,
+          height: req.height,
+          fps: req.fps,
+          bitrate: req.bitrate,
+          facing: req.facing,
+        });
+      }
+    );
+
+    void stream.startListening(47470);
+
+    return () => {
+      cancelAnimationFrame(raf);
+      statusSub.remove();
+      permSub.remove();
+      void stream.stopListening();
+    };
+  }, [refreshInsets]);
+
+  const tabSegmentWidth = tabTrackWidth > 6 ? (tabTrackWidth - 6) / 2 : 0;
+
+  useEffect(() => {
+    if (tabSegmentWidth > 0) {
+      Animated.spring(tabThumbX, {
+        toValue: activeTab === "camera" ? 0 : tabSegmentWidth,
+        useNativeDriver: true,
+        damping: 24,
+        stiffness: 380,
+        mass: 0.9,
+      }).start();
+    }
+
+    if (activeTab === "settings") {
+      settingsReveal.setValue(0);
+      Animated.timing(settingsReveal, {
+        toValue: 1,
+        duration: 180,
+        easing: Easing.bezier(0.23, 1, 0.32, 1),
+        useNativeDriver: true,
+      }).start();
+    }
+  }, [activeTab, tabSegmentWidth, tabThumbX, settingsReveal]);
+
+  const isStreaming = status.state === "streaming";
+  const isConnected = status.state === "connected" || Boolean(status.clientIp);
+  const canStartOrStop = Boolean(CoherenceStream) && (isConnected || isStreaming);
+  const bitrateMbps = (videoConfig.bitrate / 1_000_000).toFixed(1);
 
   function animateShutter(toValue: number) {
     Animated.spring(shutterScale, {
@@ -95,12 +302,27 @@ export default function App() {
     }).start();
   }
 
+  async function applyVideoConfig(next: VideoConfigState) {
+    setVideoConfig(next);
+    if (!CoherenceStream) return;
+    await CoherenceStream.setQuality({
+      width: next.width,
+      height: next.height,
+      fps: next.fps,
+      bitrate: next.bitrate,
+    });
+  }
+
   async function handleToggleStream() {
     if (!CoherenceStream) return;
     setPermissionError(null);
 
     if (isStreaming) {
-      await CoherenceStream.stopServer();
+      await CoherenceStream.stopStream();
+      return;
+    }
+
+    if (!isConnected) {
       return;
     }
 
@@ -114,25 +336,49 @@ export default function App() {
       }
     }
 
-    await CoherenceStream.startServer({
-      width: 1280,
-      height: 720,
-      fps: 30,
-      bitrate: 2_500_000,
+    await CoherenceStream.startStream({
+      width: videoConfig.width,
+      height: videoConfig.height,
+      fps: videoConfig.fps,
+      bitrate: videoConfig.bitrate,
       port: 47470,
       facing: status.activeLens,
     });
   }
 
-  async function handleSwitchLens() {
-    if (!CoherenceStream || !isStreaming) return;
+  async function handleDisconnectDesktop() {
+    if (!CoherenceStream || !isConnected) return;
     setTorchOn(false);
-    await CoherenceStream.switchCamera();
+    setDimmed(false);
+    await CoherenceStream.disconnectClient();
   }
 
-  async function handleToggleTorch() {
+  async function handleSwitchLens(facing?: "front" | "back") {
+    if (!CoherenceStream) return;
+    setTorchOn(false);
+    await CoherenceStream.switchCamera(facing);
+  }
+
+  async function handleRotateStep(targetDegrees?: number) {
+    const next =
+      typeof targetDegrees === "number"
+        ? ((targetDegrees % 360) + 360) % 360
+        : (rotationOffset + 90) % 360;
+    setRotationOffset(next);
+    if (!CoherenceStream) return;
+    await CoherenceStream.setRotationOffset(next);
+  }
+
+  async function handleToggleMirror(force?: boolean) {
+    const next = force ?? !mirror;
+    setMirror(next);
+    if (!CoherenceStream) return;
+    await CoherenceStream.setMirror(next);
+  }
+
+  async function handleToggleTorch(force?: boolean) {
     if (!CoherenceStream || !isStreaming || status.activeLens === "front") return;
-    const next = !torchOn;
+    const next = force ?? !torchOn;
     setTorchOn(next);
     await CoherenceStream.setTorch(next);
   }
@@ -147,16 +393,18 @@ export default function App() {
 
   const endpointLabel = status.localIp
     ? `${status.localIp}:${status.port}`
-    : `USB (ADB) · :${status.port}`;
+    : `USB :${status.port}`;
 
-  const badgeText =
-    status.state === "connected"
-      ? "LIVE · CONNECTED"
-      : status.state === "listening"
-        ? "READY · LISTENING"
-        : status.state === "error"
-          ? "ERROR"
-          : "720P30 · H.264";
+  const headerStatusText =
+    status.state === "error" && status.error
+      ? status.error
+      : isStreaming && isConnected
+        ? `Live · ${status.clientIp ?? "Desktop"}`
+        : isConnected
+          ? `Connected · ${status.clientIp ?? "Desktop"}`
+          : status.state === "listening"
+            ? `Not connected · ${endpointLabel}`
+            : "Standby";
 
   if (dimmed && isStreaming) {
     return (
@@ -169,7 +417,7 @@ export default function App() {
         <View style={styles.dimPill}>
           <View style={styles.dimDot} />
           <Text style={styles.dimText}>
-            Streaming · 720p30 · Double-tap to wake
+            Streaming {videoConfig.height}p{videoConfig.fps} · Double-tap to wake
           </Text>
         </View>
         <StatusBar style="light" hidden />
@@ -178,301 +426,1062 @@ export default function App() {
   }
 
   return (
-    <SafeAreaView style={styles.safeArea}>
+    <View
+      onLayout={refreshInsets}
+      style={[
+        styles.safeRoot,
+        {
+          paddingTop: insets.top + 8,
+          paddingBottom: insets.bottom + 8,
+        },
+      ]}
+    >
       <View style={styles.container}>
-        <View style={styles.topbar}>
-          <View style={styles.brand}>
-            <Image
-              source={logoSource}
-              style={styles.logo}
-              resizeMode="contain"
-              accessibilityLabel="Coherence logo"
-            />
-            <Text style={styles.title}>Coherence Mobile</Text>
-          </View>
-
-          {isStreaming ? (
-            <Pressable
-              onPress={() => setDimmed(true)}
-              accessibilityRole="button"
-              accessibilityLabel="Dim screen to save battery"
-              style={({ pressed }) => [
-                styles.dimButton,
-                pressed && styles.btnPressedSoft,
-              ]}
-            >
-              <Text style={styles.dimButtonText}>Dim</Text>
-            </Pressable>
-          ) : (
-            <View style={styles.statusPill}>
-              <View style={[styles.dot, styles.dotIdle]} />
-              <Text style={styles.statusBadgeText}>Standby</Text>
+        <View style={styles.headerStack}>
+          <View style={styles.topbar}>
+            <View style={styles.brandRow}>
+              <Image
+                source={logoSource}
+                style={styles.logo}
+                resizeMode="contain"
+                accessibilityLabel="Coherence logo"
+              />
+              <Text style={styles.title}>Coherence</Text>
             </View>
-          )}
-        </View>
 
-        <View style={styles.previewStage}>
-          {isStreaming && CoherencePreviewView ? (
-            <CoherencePreviewView active style={styles.previewNative} />
-          ) : (
-            <View style={styles.previewPlaceholder}>
-              <View style={styles.standbyHalo}>
-                <Image
-                  source={logoSource}
-                  style={styles.standbyLogo}
-                  resizeMode="contain"
-                />
-              </View>
-              <Text style={styles.standbyTitle}>
-                {CoherenceStream ? "Waiting to stream" : "Dev build required"}
-              </Text>
-              <Text style={styles.placeholderText}>
-                {CoherenceStream
-                  ? "Tap the shutter below to start broadcasting your camera."
-                  : "Run npx expo run:android to enable native Camera2 streaming."}
-              </Text>
-            </View>
-          )}
-
-          <View style={styles.hudTop}>
-            <View style={styles.hudPill}>
+            <View style={styles.inlineStatusRow}>
               <View
                 style={[
-                  styles.dot,
-                  status.state === "connected"
-                    ? styles.dotConnected
-                    : status.state === "listening"
-                      ? styles.dotListening
-                      : status.state === "error"
-                        ? styles.dotError
-                        : styles.dotStandby,
+                  styles.statusDot,
+                  status.state === "error"
+                    ? styles.dotError
+                    : isStreaming || isConnected
+                      ? styles.dotConnected
+                      : status.state === "listening"
+                        ? styles.dotListening
+                        : styles.dotIdle,
                 ]}
               />
-              <Text style={styles.hudText}>{badgeText}</Text>
-            </View>
-          </View>
-
-          <View style={styles.hudBottom}>
-            <View style={styles.hudPill}>
-              <Text style={styles.endpointText} numberOfLines={1}>
-                {permissionError ??
-                  (status.state === "error" && status.error
-                    ? status.error
-                    : status.state === "connected" && status.clientIp
-                      ? `Desktop · ${status.clientIp}`
-                      : endpointLabel)}
+              <Text style={styles.inlineStatusText} numberOfLines={1}>
+                {headerStatusText}
               </Text>
             </View>
           </View>
-        </View>
 
-        <View style={styles.thumbDock}>
-          <View style={styles.sideSlot}>
-            <Pressable
-              onPress={() => void handleSwitchLens()}
-              disabled={!isStreaming}
-              accessibilityRole="button"
-              accessibilityLabel={`Switch camera lens, currently ${status.activeLens}`}
-              style={({ pressed }) => [
-                styles.circleBtn,
-                pressed && styles.btnPressedSoft,
-                !isStreaming && styles.btnDisabled,
-              ]}
-            >
-              <FlipGlyph color={colors.ink.primary} />
-            </Pressable>
-            <Text style={styles.slotCaption}>
-              {status.activeLens === "front" ? "Front" : "Back"}
-            </Text>
-          </View>
-
-          <View style={styles.shutterSlot}>
-            <Animated.View style={{ transform: [{ scale: shutterScale }] }}>
-              <Pressable
-                onPressIn={() => animateShutter(0.93)}
-                onPressOut={() => animateShutter(1)}
-                onPress={() => void handleToggleStream()}
-                disabled={!CoherenceStream}
-                accessibilityRole="button"
-                accessibilityLabel={
-                  isStreaming ? "Stop camera stream" : "Start camera stream"
-                }
+          <View
+            style={styles.tabTrack}
+            accessibilityRole="tablist"
+            onLayout={(e) => setTabTrackWidth(e.nativeEvent.layout.width)}
+          >
+            {tabSegmentWidth > 0 && (
+              <Animated.View
+                pointerEvents="none"
                 style={[
-                  styles.shutterRing,
-                  !CoherenceStream && styles.btnDisabled,
+                  styles.tabSlider,
+                  {
+                    width: tabSegmentWidth,
+                    transform: [{ translateX: tabThumbX }],
+                  },
+                ]}
+              />
+            )}
+            <Pressable
+              onPress={() => setActiveTab("camera")}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: activeTab === "camera" }}
+              style={styles.tabSegment}
+            >
+              <CameraTabGlyph
+                color={
+                  activeTab === "camera"
+                    ? colors.ink.onSolid
+                    : colors.ink.secondary
+                }
+              />
+              <Text
+                style={[
+                  styles.tabSegmentText,
+                  activeTab === "camera" && styles.tabSegmentTextActive,
                 ]}
               >
-                <View
-                  style={[
-                    styles.shutterCore,
-                    isStreaming ? styles.shutterCoreStop : styles.shutterCoreStart,
-                  ]}
-                />
-              </Pressable>
-            </Animated.View>
-            <Text style={styles.slotCaption}>
-              {isStreaming ? "Stop" : "Stream"}
-            </Text>
-          </View>
-
-          <View style={styles.sideSlot}>
-            <Pressable
-              onPress={() => void handleToggleTorch()}
-              disabled={!isStreaming || status.activeLens === "front"}
-              accessibilityRole="button"
-              accessibilityLabel="Toggle flashlight torch"
-              style={({ pressed }) => [
-                styles.circleBtn,
-                torchOn && styles.circleBtnActive,
-                pressed && styles.btnPressedSoft,
-                (!isStreaming || status.activeLens === "front") &&
-                  styles.btnDisabled,
-              ]}
-            >
-              <TorchGlyph
-                color={torchOn ? colors.ink.onSolid : colors.ink.primary}
-                active={torchOn}
-              />
+                Camera
+              </Text>
             </Pressable>
-            <Text style={styles.slotCaption}>Torch</Text>
+            <Pressable
+              onPress={() => setActiveTab("settings")}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: activeTab === "settings" }}
+              style={styles.tabSegment}
+            >
+              <SlidersTabGlyph
+                color={
+                  activeTab === "settings"
+                    ? colors.ink.onSolid
+                    : colors.ink.secondary
+                }
+              />
+              <Text
+                style={[
+                  styles.tabSegmentText,
+                  activeTab === "settings" && styles.tabSegmentTextActive,
+                ]}
+              >
+                Settings
+              </Text>
+            </Pressable>
           </View>
         </View>
+
+        {activeTab === "camera" ? (
+          <>
+            <View style={styles.previewStage}>
+              {isStreaming && CoherencePreviewView ? (
+                <CoherencePreviewView
+                  active
+                  mirrored={mirror}
+                  style={styles.previewNative}
+                />
+              ) : !isConnected ? (
+                <View style={styles.stageCenter}>
+                  <Text style={styles.stageEyebrow}>
+                    {CoherenceStream ? endpointLabel : "Dev build required"}
+                  </Text>
+                  <Text style={styles.stageTitle}>
+                    {CoherenceStream ? "Not connected" : "Native build missing"}
+                  </Text>
+                  <Text style={styles.stageSub}>
+                    {permissionError ??
+                      (!CoherenceStream
+                        ? "Run pnpm exec expo run:android to enable Camera2 streaming."
+                        : "Open Coherence Desktop and connect via Wi-Fi radar or USB.")}
+                  </Text>
+                </View>
+              ) : (
+                <View style={styles.stageCenter}>
+                  <View style={styles.stageConnectedRow}>
+                    <View style={[styles.statusDot, styles.dotConnected]} />
+                    <Text style={styles.stageConnectedText}>
+                      Connected to {status.clientIp ?? "Desktop"}
+                    </Text>
+                  </View>
+                  <Text style={styles.stageTitle}>Ready to stream</Text>
+                  <Text style={styles.stageSub}>
+                    {permissionError ??
+                      `${status.activeLens === "front" ? "Front" : "Back"} camera · ${videoConfig.height}p${videoConfig.fps} · ${bitrateMbps}M${rotationOffset > 0 ? ` · ${rotationOffset}°` : ""}${mirror ? " · Mirror" : ""}`}
+                  </Text>
+                  <View style={styles.stageActionRow}>
+                    <Pressable
+                      onPress={() => setActiveTab("settings")}
+                      style={({ pressed }) => [
+                        styles.stageGhostBtn,
+                        pressed && styles.btnPressedSoft,
+                      ]}
+                    >
+                      <Text style={styles.stageGhostBtnText}>Video settings</Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => void handleDisconnectDesktop()}
+                      style={({ pressed }) => [
+                        styles.stageGhostBtn,
+                        pressed && styles.btnPressedSoft,
+                      ]}
+                    >
+                      <Text style={styles.stageDisconnectText}>Disconnect</Text>
+                    </Pressable>
+                  </View>
+                </View>
+              )}
+
+              {isStreaming && (
+                <>
+                  <View style={styles.monitorOsd}>
+                    <View style={[styles.statusDot, styles.dotConnected]} />
+                    <Text style={styles.monitorOsdText}>
+                      {videoConfig.width}×{videoConfig.height} · {videoConfig.fps} fps
+                      {rotationOffset > 0 ? ` · ${rotationOffset}°` : ""}
+                      {mirror ? " · Mirror" : ""}
+                    </Text>
+                  </View>
+
+                  <View style={styles.stageTopActions}>
+                    <Pressable
+                      onPress={() => setDimmed(true)}
+                      accessibilityRole="button"
+                      accessibilityLabel="Dim screen to save battery"
+                      style={({ pressed }) => [
+                        styles.stageTopBtn,
+                        pressed && styles.btnPressedSoft,
+                      ]}
+                    >
+                      <Text style={styles.stageTopBtnText}>Dim</Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => void handleDisconnectDesktop()}
+                      accessibilityRole="button"
+                      accessibilityLabel="Disconnect desktop"
+                      style={({ pressed }) => [
+                        styles.stageTopBtn,
+                        pressed && styles.btnPressedSoft,
+                      ]}
+                    >
+                      <Text style={styles.stageDisconnectText}>Disconnect</Text>
+                    </Pressable>
+                  </View>
+                </>
+              )}
+            </View>
+
+            <View style={styles.thumbDock}>
+              <View style={styles.dockSlot}>
+                <Pressable
+                  onPress={() => void handleSwitchLens()}
+                  disabled={!CoherenceStream}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Switch camera lens, currently ${status.activeLens}`}
+                  style={({ pressed }) => [
+                    styles.circleBtn,
+                    pressed && styles.btnPressedSoft,
+                    !CoherenceStream && styles.btnDisabled,
+                  ]}
+                >
+                  <FlipGlyph color={colors.ink.primary} />
+                </Pressable>
+                <Text style={styles.slotCaption}>
+                  {status.activeLens === "front" ? "Front" : "Back"}
+                </Text>
+              </View>
+
+              <View style={styles.dockSlot}>
+                <Pressable
+                  onPress={() => void handleRotateStep()}
+                  disabled={!CoherenceStream}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Rotate output 90 degrees, currently ${rotationOffset} degrees`}
+                  style={({ pressed }) => [
+                    styles.circleBtn,
+                    rotationOffset > 0 && styles.circleBtnActive,
+                    pressed && styles.btnPressedSoft,
+                    !CoherenceStream && styles.btnDisabled,
+                  ]}
+                >
+                  <RotateGlyph
+                    color={
+                      rotationOffset > 0
+                        ? colors.ink.onSolid
+                        : colors.ink.primary
+                    }
+                  />
+                </Pressable>
+                <Text style={styles.slotCaption}>
+                  {rotationOffset > 0 ? `${rotationOffset}°` : "Rotate"}
+                </Text>
+              </View>
+
+              <View style={styles.shutterSlot}>
+                <Animated.View style={{ transform: [{ scale: shutterScale }] }}>
+                  <Pressable
+                    onPressIn={() => {
+                      if (canStartOrStop) animateShutter(0.93);
+                    }}
+                    onPressOut={() => {
+                      if (canStartOrStop) animateShutter(1);
+                    }}
+                    onPress={() => void handleToggleStream()}
+                    disabled={!canStartOrStop}
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      isStreaming
+                        ? "Stop camera stream"
+                        : isConnected
+                          ? "Start camera stream"
+                          : "Connect to desktop before streaming"
+                    }
+                    style={[
+                      styles.shutterRing,
+                      !canStartOrStop && styles.btnDisabled,
+                    ]}
+                  >
+                    <View
+                      style={[
+                        styles.shutterCore,
+                        isStreaming
+                          ? styles.shutterCoreStop
+                          : styles.shutterCoreStart,
+                      ]}
+                    />
+                  </Pressable>
+                </Animated.View>
+                <Text style={styles.slotCaption}>
+                  {isStreaming
+                    ? "Stop"
+                    : isConnected
+                      ? "Stream"
+                      : "Waiting"}
+                </Text>
+              </View>
+
+              <View style={styles.dockSlot}>
+                <Pressable
+                  onPress={() => void handleToggleMirror()}
+                  disabled={!CoherenceStream}
+                  accessibilityRole="button"
+                  accessibilityLabel="Mirror video horizontally"
+                  accessibilityState={{ selected: mirror }}
+                  style={({ pressed }) => [
+                    styles.circleBtn,
+                    mirror && styles.circleBtnActive,
+                    pressed && styles.btnPressedSoft,
+                    !CoherenceStream && styles.btnDisabled,
+                  ]}
+                >
+                  <MirrorGlyph
+                    color={mirror ? colors.ink.onSolid : colors.ink.primary}
+                  />
+                </Pressable>
+                <Text style={styles.slotCaption}>Mirror</Text>
+              </View>
+
+              <View style={styles.dockSlot}>
+                <Pressable
+                  onPress={() => void handleToggleTorch()}
+                  disabled={!isStreaming || status.activeLens === "front"}
+                  accessibilityRole="button"
+                  accessibilityLabel="Toggle flashlight torch"
+                  style={({ pressed }) => [
+                    styles.circleBtn,
+                    torchOn && styles.circleBtnActive,
+                    pressed && styles.btnPressedSoft,
+                    (!isStreaming || status.activeLens === "front") &&
+                      styles.btnDisabled,
+                  ]}
+                >
+                  <TorchGlyph
+                    color={torchOn ? colors.ink.onSolid : colors.ink.primary}
+                    active={torchOn}
+                  />
+                </Pressable>
+                <Text style={styles.slotCaption}>Torch</Text>
+              </View>
+            </View>
+          </>
+        ) : (
+          <Animated.View
+            style={[
+              styles.settingsWrap,
+              {
+                opacity: settingsReveal.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [0.85, 1],
+                }),
+                transform: [
+                  {
+                    translateY: settingsReveal.interpolate({
+                      inputRange: [0, 1],
+                      outputRange: [6, 0],
+                    }),
+                  },
+                ],
+              },
+            ]}
+          >
+            <ScrollView
+              style={styles.settingsScroll}
+              contentContainerStyle={styles.settingsContent}
+              showsVerticalScrollIndicator={false}
+            >
+              <View style={styles.sectionBlock}>
+                <Text style={styles.sectionTitle}>Video presets</Text>
+                <View style={styles.groupBox}>
+                  {VIDEO_PRESETS.map((preset, idx) => {
+                    const selected =
+                      videoConfig.width === preset.config.width &&
+                      videoConfig.height === preset.config.height &&
+                      videoConfig.fps === preset.config.fps &&
+                      videoConfig.bitrate === preset.config.bitrate;
+                    return (
+                      <Pressable
+                        key={preset.id}
+                        onPress={() => void applyVideoConfig(preset.config)}
+                        style={({ pressed }) => [
+                          styles.groupRow,
+                          idx > 0 && styles.groupRowBorder,
+                          pressed && styles.rowPressed,
+                        ]}
+                      >
+                        <View style={styles.rowTextCol}>
+                          <Text style={styles.rowLabel}>{preset.label}</Text>
+                          <Text style={styles.rowSub}>{preset.subtitle}</Text>
+                        </View>
+                        <View
+                          style={[
+                            styles.radioOuter,
+                            selected && styles.radioOuterActive,
+                          ]}
+                        >
+                          {selected && <View style={styles.radioInner} />}
+                        </View>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </View>
+
+              <View style={styles.sectionBlock}>
+                <Text style={styles.sectionTitle}>Stream tuning</Text>
+                <View style={styles.groupBox}>
+                  <View style={styles.groupRow}>
+                    <Text style={styles.rowLabel}>Resolution</Text>
+                    <View style={styles.miniSegmentGroup}>
+                      {[
+                        { label: "720p", w: 1280, h: 720 },
+                        { label: "1080p", w: 1920, h: 1080 },
+                      ].map((opt) => {
+                        const active = videoConfig.height === opt.h;
+                        return (
+                          <Pressable
+                            key={opt.label}
+                            onPress={() =>
+                              void applyVideoConfig({
+                                ...videoConfig,
+                                width: opt.w,
+                                height: opt.h,
+                              })
+                            }
+                            style={[
+                              styles.miniSegment,
+                              active && styles.miniSegmentActive,
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.miniSegmentText,
+                                active && styles.miniSegmentTextActive,
+                              ]}
+                            >
+                              {opt.label}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+
+                  <View style={[styles.groupRow, styles.groupRowBorder]}>
+                    <Text style={styles.rowLabel}>Frame rate</Text>
+                    <View style={styles.miniSegmentGroup}>
+                      {[30, 60].map((fpsVal) => {
+                        const active = videoConfig.fps === fpsVal;
+                        return (
+                          <Pressable
+                            key={fpsVal}
+                            onPress={() =>
+                              void applyVideoConfig({
+                                ...videoConfig,
+                                fps: fpsVal,
+                              })
+                            }
+                            style={[
+                              styles.miniSegment,
+                              active && styles.miniSegmentActive,
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.miniSegmentText,
+                                active && styles.miniSegmentTextActive,
+                              ]}
+                            >
+                              {fpsVal} fps
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+
+                  <View style={[styles.groupRow, styles.groupRowBorder]}>
+                    <Text style={styles.rowLabel}>Bitrate</Text>
+                    <View style={styles.miniSegmentGroup}>
+                      {[
+                        { label: "2.5M", bps: 2_500_000 },
+                        { label: "4M", bps: 4_000_000 },
+                        { label: "6M", bps: 6_000_000 },
+                      ].map((opt) => {
+                        const active = videoConfig.bitrate === opt.bps;
+                        return (
+                          <Pressable
+                            key={opt.label}
+                            onPress={() =>
+                              void applyVideoConfig({
+                                ...videoConfig,
+                                bitrate: opt.bps,
+                              })
+                            }
+                            style={[
+                              styles.miniSegment,
+                              active && styles.miniSegmentActive,
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.miniSegmentText,
+                                active && styles.miniSegmentTextActive,
+                              ]}
+                            >
+                              {opt.label}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+                </View>
+              </View>
+
+              <View style={styles.sectionBlock}>
+                <Text style={styles.sectionTitle}>Camera & orientation</Text>
+                <View style={styles.groupBox}>
+                  <View style={styles.groupRow}>
+                    <Text style={styles.rowLabel}>Lens</Text>
+                    <View style={styles.miniSegmentGroup}>
+                      {(["back", "front"] as const).map((lens) => {
+                        const active = status.activeLens === lens;
+                        return (
+                          <Pressable
+                            key={lens}
+                            onPress={() => void handleSwitchLens(lens)}
+                            style={[
+                              styles.miniSegment,
+                              active && styles.miniSegmentActive,
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.miniSegmentText,
+                                active && styles.miniSegmentTextActive,
+                              ]}
+                            >
+                              {lens === "back" ? "Back" : "Front"}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+
+                  <View style={[styles.groupRow, styles.groupRowBorder]}>
+                    <View style={styles.rowTextCol}>
+                      <Text style={styles.rowLabel}>Rotate output</Text>
+                      <Text style={styles.rowSub}>
+                        Adds clockwise offset to desktop stream
+                      </Text>
+                    </View>
+                    <View style={styles.miniSegmentGroup}>
+                      {[0, 90, 180, 270].map((deg) => {
+                        const active = rotationOffset === deg;
+                        return (
+                          <Pressable
+                            key={deg}
+                            onPress={() => void handleRotateStep(deg)}
+                            style={[
+                              styles.miniSegment,
+                              active && styles.miniSegmentActive,
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.miniSegmentText,
+                                active && styles.miniSegmentTextActive,
+                              ]}
+                            >
+                              {deg}°
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+
+                  <View style={[styles.groupRow, styles.groupRowBorder]}>
+                    <View style={styles.rowTextCol}>
+                      <Text style={styles.rowLabel}>Mirror horizontally</Text>
+                      <Text style={styles.rowSub}>
+                        Syncs preview and desktop output
+                      </Text>
+                    </View>
+                    <View style={styles.miniSegmentGroup}>
+                      {[false, true].map((enabled) => {
+                        const active = mirror === enabled;
+                        return (
+                          <Pressable
+                            key={String(enabled)}
+                            onPress={() => void handleToggleMirror(enabled)}
+                            style={[
+                              styles.miniSegment,
+                              active && styles.miniSegmentActive,
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.miniSegmentText,
+                                active && styles.miniSegmentTextActive,
+                              ]}
+                            >
+                              {enabled ? "On" : "Off"}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+
+                  <View style={[styles.groupRow, styles.groupRowBorder]}>
+                    <View style={styles.rowTextCol}>
+                      <Text style={styles.rowLabel}>Flashlight torch</Text>
+                      <Text style={styles.rowSub}>
+                        {!isStreaming
+                          ? "Available while streaming"
+                          : status.activeLens === "front"
+                            ? "Back camera only"
+                            : torchOn
+                              ? "Torch enabled"
+                              : "Off"}
+                      </Text>
+                    </View>
+                    <View style={styles.miniSegmentGroup}>
+                      {[false, true].map((enabled) => {
+                        const active = torchOn === enabled;
+                        const disabled =
+                          !isStreaming || status.activeLens === "front";
+                        return (
+                          <Pressable
+                            key={String(enabled)}
+                            disabled={disabled}
+                            onPress={() => void handleToggleTorch(enabled)}
+                            style={[
+                              styles.miniSegment,
+                              active && styles.miniSegmentActive,
+                              disabled && styles.btnDisabled,
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.miniSegmentText,
+                                active && styles.miniSegmentTextActive,
+                              ]}
+                            >
+                              {enabled ? "On" : "Off"}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+
+                  <Pressable
+                    disabled={!isStreaming || !CoherenceStream}
+                    onPress={() => void CoherenceStream?.requestIdr()}
+                    style={({ pressed }) => [
+                      styles.groupRow,
+                      styles.groupRowBorder,
+                      pressed && styles.rowPressed,
+                      (!isStreaming || !CoherenceStream) && styles.rowMuted,
+                    ]}
+                  >
+                    <View style={styles.rowTextCol}>
+                      <Text style={styles.rowLabel}>Refresh keyframe (IDR)</Text>
+                      <Text style={styles.rowSub}>
+                        Clears artifacts if Wi-Fi drops packets
+                      </Text>
+                    </View>
+                    <Text style={styles.rowActionText}>Send</Text>
+                  </Pressable>
+
+                  <Pressable
+                    disabled={!isStreaming}
+                    onPress={() => {
+                      setActiveTab("camera");
+                      setDimmed(true);
+                    }}
+                    style={({ pressed }) => [
+                      styles.groupRow,
+                      styles.groupRowBorder,
+                      pressed && styles.rowPressed,
+                      !isStreaming && styles.rowMuted,
+                    ]}
+                  >
+                    <View style={styles.rowTextCol}>
+                      <Text style={styles.rowLabel}>OLED screen dimmer</Text>
+                      <Text style={styles.rowSub}>
+                        Saves phone battery during long calls
+                      </Text>
+                    </View>
+                    <Text style={styles.rowActionText}>Dim</Text>
+                  </Pressable>
+                </View>
+              </View>
+
+              <View style={styles.sectionBlock}>
+                <Text style={styles.sectionTitle}>Connection</Text>
+                <View style={styles.groupBox}>
+                  <View style={styles.groupRow}>
+                    <Text style={styles.rowLabel}>Wi-Fi address</Text>
+                    <Text style={styles.rowValue}>
+                      {status.localIp
+                        ? `${status.localIp}:${status.port}`
+                        : "Not connected"}
+                    </Text>
+                  </View>
+                  <View style={[styles.groupRow, styles.groupRowBorder]}>
+                    <Text style={styles.rowLabel}>Wi-Fi radar port</Text>
+                    <Text style={styles.rowValue}>
+                      {status.state === "idle" ? "Idle" : "UDP 47471"}
+                    </Text>
+                  </View>
+                  <View style={[styles.groupRow, styles.groupRowBorder]}>
+                    <Text style={styles.rowLabel}>Desktop peer</Text>
+                    <Text style={styles.rowValue}>
+                      {status.clientIp ?? "Not connected"}
+                    </Text>
+                  </View>
+                  {isConnected && (
+                    <Pressable
+                      onPress={() => void handleDisconnectDesktop()}
+                      style={({ pressed }) => [
+                        styles.groupRow,
+                        styles.groupRowBorder,
+                        pressed && styles.rowPressed,
+                      ]}
+                    >
+                      <View style={styles.rowTextCol}>
+                        <Text style={styles.rowDangerLabel}>
+                          Disconnect desktop
+                        </Text>
+                        <Text style={styles.rowSub}>
+                          Stops stream and returns to pairing standby
+                        </Text>
+                      </View>
+                      <Text style={styles.rowDangerAction}>Disconnect</Text>
+                    </Pressable>
+                  )}
+                </View>
+              </View>
+            </ScrollView>
+          </Animated.View>
+        )}
       </View>
       <StatusBar style="dark" />
-    </SafeAreaView>
+    </View>
   );
 }
 
-const androidTopInset =
-  Platform.OS === "android" ? (RNStatusBar.currentHeight ?? 24) : 0;
-
 const glyphStyles = StyleSheet.create({
-  box: {
-    width: 18,
+  flipBox: {
+    width: 22,
     height: 18,
+    position: "relative",
     alignItems: "center",
     justifyContent: "center",
   },
-  arcTop: {
-    width: 15,
-    height: 8,
-    borderTopWidth: 1.8,
-    borderLeftWidth: 1.8,
-    borderRightWidth: 1.8,
+  flipArcTop: {
+    position: "absolute",
+    top: 1,
+    width: 16,
+    height: 7,
+    borderTopWidth: 2,
+    borderLeftWidth: 2,
+    borderRightWidth: 2,
     borderTopLeftRadius: 8,
     borderTopRightRadius: 8,
   },
-  arcBottom: {
-    width: 15,
-    height: 8,
-    marginTop: 2,
-    borderBottomWidth: 1.8,
-    borderLeftWidth: 1.8,
-    borderRightWidth: 1.8,
+  flipArrowRight: {
+    position: "absolute",
+    top: 4,
+    right: 0,
+    width: 0,
+    height: 0,
+    borderTopWidth: 3.5,
+    borderBottomWidth: 3.5,
+    borderLeftWidth: 5,
+    borderTopColor: "transparent",
+    borderBottomColor: "transparent",
+    transform: [{ rotate: "35deg" }],
+  },
+  flipDot: {
+    width: 4,
+    height: 4,
+    borderRadius: 2,
+  },
+  flipArcBottom: {
+    position: "absolute",
+    bottom: 1,
+    width: 16,
+    height: 7,
+    borderBottomWidth: 2,
+    borderLeftWidth: 2,
+    borderRightWidth: 2,
     borderBottomLeftRadius: 8,
     borderBottomRightRadius: 8,
   },
-  torchWrap: {
+  flipArrowLeft: {
+    position: "absolute",
+    bottom: 4,
+    left: 0,
+    width: 0,
+    height: 0,
+    borderTopWidth: 3.5,
+    borderBottomWidth: 3.5,
+    borderRightWidth: 5,
+    borderTopColor: "transparent",
+    borderBottomColor: "transparent",
+    transform: [{ rotate: "35deg" }],
+  },
+  rotBox: {
+    width: 20,
+    height: 18,
+    position: "relative",
+  },
+  rotFrame: {
+    position: "absolute",
+    left: 1,
+    bottom: 1,
+    width: 11,
+    height: 11,
+    borderRadius: 2.5,
+    borderWidth: 1.8,
+  },
+  rotCornerArm: {
+    position: "absolute",
+    top: 2,
+    right: 3,
+    width: 7,
+    height: 7,
+    borderTopWidth: 1.8,
+    borderRightWidth: 1.8,
+    borderTopRightRadius: 4,
+  },
+  rotArrowDown: {
+    position: "absolute",
+    top: 7,
+    right: 0.5,
+    width: 0,
+    height: 0,
+    borderLeftWidth: 3.5,
+    borderRightWidth: 3.5,
+    borderTopWidth: 4.5,
+    borderLeftColor: "transparent",
+    borderRightColor: "transparent",
+  },
+  mirrorBox: {
+    width: 20,
+    height: 16,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  mirrorTriLeft: {
+    width: 0,
+    height: 0,
+    borderTopWidth: 5,
+    borderBottomWidth: 5,
+    borderLeftWidth: 6.5,
+    borderTopColor: "transparent",
+    borderBottomColor: "transparent",
+  },
+  mirrorAxis: {
+    width: 2,
+    height: 16,
+    borderRadius: 1,
+  },
+  mirrorTriRight: {
+    width: 0,
+    height: 0,
+    borderTopWidth: 5,
+    borderBottomWidth: 5,
+    borderRightWidth: 6.5,
+    borderTopColor: "transparent",
+    borderBottomColor: "transparent",
+  },
+  boltWrap: {
+    width: 14,
+    height: 18,
+    position: "relative",
+  },
+  boltTop: {
+    position: "absolute",
+    top: 0,
+    left: 2,
+    width: 0,
+    height: 0,
+    borderLeftWidth: 5,
+    borderRightWidth: 1,
+    borderBottomWidth: 10,
+    borderLeftColor: "transparent",
+    borderRightColor: "transparent",
+    transform: [{ skewX: "-14deg" }],
+  },
+  boltBottom: {
+    position: "absolute",
+    bottom: 0,
+    right: 2,
+    width: 0,
+    height: 0,
+    borderLeftWidth: 1,
+    borderRightWidth: 5,
+    borderTopWidth: 10,
+    borderLeftColor: "transparent",
+    borderRightColor: "transparent",
+    transform: [{ skewX: "-14deg" }],
+  },
+  tabCamWrap: {
+    width: 14,
+    height: 12,
+    alignItems: "center",
+    justifyContent: "flex-end",
+  },
+  tabCamBump: {
+    width: 6,
+    height: 2,
+    borderTopLeftRadius: 1.5,
+    borderTopRightRadius: 1.5,
+  },
+  tabCamBody: {
+    width: 14,
+    height: 10,
+    borderRadius: 3,
+    borderWidth: 1.6,
     alignItems: "center",
     justifyContent: "center",
-    gap: 1.5,
   },
-  torchHead: {
-    width: 10,
-    height: 6,
-    borderWidth: 1.8,
+  tabCamLens: {
+    width: 5,
+    height: 5,
+    borderRadius: 3,
+    borderWidth: 1.4,
+  },
+  slidersWrap: {
+    width: 13,
+    height: 10,
+    justifyContent: "space-between",
+  },
+  sliderLine: {
+    height: 1.6,
+    borderRadius: 1,
+    position: "relative",
+    justifyContent: "center",
+  },
+  sliderKnobLeft: {
+    position: "absolute",
+    left: 2,
+    width: 4,
+    height: 4,
     borderRadius: 2,
   },
-  torchStem: {
+  sliderKnobRight: {
+    position: "absolute",
+    right: 2,
     width: 4,
-    height: 10,
+    height: 4,
     borderRadius: 2,
   },
 });
 
 const styles = StyleSheet.create({
-  safeArea: {
+  safeRoot: {
     flex: 1,
     backgroundColor: colors.bg.canvas,
-    paddingTop: androidTopInset,
   },
   container: {
     flex: 1,
-    backgroundColor: colors.bg.canvas,
-    paddingHorizontal: spacing.lg,
-    paddingTop: spacing.md,
-    paddingBottom: spacing.lg,
-    gap: spacing.md,
+    paddingHorizontal: spacing.md,
+    gap: 12,
+  },
+  headerStack: {
+    gap: 10,
   },
   topbar: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: spacing.sm,
+    gap: 12,
   },
-  brand: {
+  brandRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 10,
+    gap: 8,
   },
   logo: {
-    width: 28,
-    height: 28,
+    width: 22,
+    height: 22,
   },
   title: {
     fontSize: 18,
-    fontWeight: typography.display.weight,
+    fontWeight: "600",
     letterSpacing: -0.4,
     color: colors.ink.primary,
   },
-  statusPill: {
+  inlineStatusRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    backgroundColor: colors.bg.surface,
-    borderWidth: 1,
-    borderColor: colors.border.subtle,
-    borderRadius: radii.pill,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
+    flexShrink: 1,
   },
-  statusBadgeText: {
-    fontSize: 12,
+  inlineStatusText: {
+    fontSize: 12.5,
     fontWeight: "500",
-    color: colors.ink.primary,
+    color: colors.ink.secondary,
+    fontVariant: ["tabular-nums"],
   },
-  dimButton: {
-    backgroundColor: colors.bg.surface,
-    borderWidth: 1,
-    borderColor: colors.border.subtle,
-    borderRadius: radii.pill,
-    paddingHorizontal: 14,
-    paddingVertical: 6,
-  },
-  dimButtonText: {
-    fontSize: 12,
-    fontWeight: "500",
-    color: colors.ink.primary,
-  },
-  dot: {
-    width: 7,
-    height: 7,
+  statusDot: {
+    width: 6,
+    height: 6,
     borderRadius: radii.pill,
   },
   dotConnected: {
     backgroundColor: colors.status.live,
   },
   dotListening: {
-    backgroundColor: colors.bg.canvas,
+    backgroundColor: colors.ink.primary,
   },
   dotError: {
     backgroundColor: colors.status.error,
   },
-  dotStandby: {
-    backgroundColor: "rgba(241, 211, 211, 0.65)",
-  },
   dotIdle: {
     backgroundColor: colors.ink.muted,
+  },
+  tabTrack: {
+    flexDirection: "row",
+    position: "relative",
+    backgroundColor: colors.bg.surfaceRecessed,
+    borderRadius: radii.pill,
+    padding: 3,
+  },
+  tabSlider: {
+    position: "absolute",
+    top: 3,
+    bottom: 3,
+    left: 3,
+    backgroundColor: colors.ink.primary,
+    borderRadius: radii.pill,
+    boxShadow: shadows.card,
+  },
+  tabSegment: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    paddingVertical: 8,
+    borderRadius: radii.pill,
+    zIndex: 1,
+  },
+  tabSegmentText: {
+    fontSize: 13,
+    fontWeight: "500",
+    color: colors.ink.secondary,
+  },
+  tabSegmentTextActive: {
+    color: colors.ink.onSolid,
   },
   previewStage: {
     flex: 1,
@@ -480,7 +1489,7 @@ const styles = StyleSheet.create({
     borderCurve: "continuous",
     backgroundColor: colors.bg.stageDark,
     borderWidth: 1,
-    borderColor: colors.border.onDark,
+    borderColor: colors.border.subtle,
     overflow: "hidden",
     position: "relative",
     boxShadow: shadows.stage,
@@ -488,103 +1497,133 @@ const styles = StyleSheet.create({
   previewNative: {
     flex: 1,
   },
-  hudTop: {
-    position: "absolute",
-    top: 14,
-    left: 14,
-    zIndex: 3,
-  },
-  hudBottom: {
-    position: "absolute",
-    bottom: 14,
-    left: 14,
-    right: 14,
-    alignItems: "center",
-    zIndex: 3,
-  },
-  hudPill: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 7,
-    backgroundColor: colors.overlay.hudDark,
-    borderWidth: 1,
-    borderColor: colors.border.onDarkHighlight,
-    borderRadius: radii.pill,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-  },
-  hudText: {
-    fontSize: 11,
-    fontWeight: "600",
-    letterSpacing: 0.4,
-    color: colors.ink.onSolid,
-    fontVariant: ["tabular-nums"],
-  },
-  endpointText: {
-    fontSize: 12,
-    fontWeight: "500",
-    fontVariant: ["tabular-nums"],
-    color: colors.ink.onSolid,
-  },
-  previewPlaceholder: {
+  stageCenter: {
     flex: 1,
     alignItems: "center",
     justifyContent: "center",
     padding: spacing.xl,
     gap: 10,
   },
-  standbyHalo: {
-    width: 68,
-    height: 68,
-    borderRadius: radii.lg,
-    borderCurve: "continuous",
-    backgroundColor: colors.bg.canvas,
+  stageEyebrow: {
+    fontSize: 13,
+    fontWeight: "600",
+    color: colors.bg.canvas,
+    fontVariant: ["tabular-nums"],
+  },
+  stageConnectedRow: {
+    flexDirection: "row",
     alignItems: "center",
-    justifyContent: "center",
-    marginBottom: 4,
+    gap: 7,
   },
-  standbyLogo: {
-    width: 34,
-    height: 34,
-  },
-  standbyTitle: {
-    fontSize: 17,
+  stageConnectedText: {
+    fontSize: 13,
     fontWeight: "500",
+    color: colors.bg.canvas,
+    fontVariant: ["tabular-nums"],
+  },
+  stageTitle: {
+    fontSize: 20,
+    fontWeight: "600",
+    letterSpacing: -0.3,
     color: colors.ink.onSolid,
   },
-  placeholderText: {
+  stageSub: {
     fontSize: typography.caption.size,
     color: colors.ink.onDarkMuted,
     textAlign: "center",
     lineHeight: 20,
+    maxWidth: 270,
+    fontVariant: ["tabular-nums"],
+  },
+  stageActionRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    marginTop: 6,
+  },
+  stageGhostBtn: {
+    paddingHorizontal: 13,
+    paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: "rgba(255, 255, 255, 0.08)",
+    borderWidth: 1,
+    borderColor: "rgba(255, 255, 255, 0.12)",
+  },
+  stageGhostBtnText: {
+    fontSize: 12.5,
+    fontWeight: "500",
+    color: colors.ink.onSolid,
+  },
+  stageDisconnectText: {
+    fontSize: 12.5,
+    fontWeight: "500",
+    color: colors.bg.canvas,
+  },
+  monitorOsd: {
+    position: "absolute",
+    top: 12,
+    left: 12,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+    backgroundColor: colors.overlay.hudDark,
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    zIndex: 3,
+  },
+  monitorOsdText: {
+    fontSize: 11,
+    fontWeight: "500",
+    color: colors.ink.onSolid,
+    fontVariant: ["tabular-nums"],
+  },
+  stageTopActions: {
+    position: "absolute",
+    top: 12,
+    right: 12,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    zIndex: 3,
+  },
+  stageTopBtn: {
+    backgroundColor: colors.overlay.hudDark,
+    borderRadius: 10,
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+  },
+  stageTopBtnText: {
+    fontSize: 11.5,
+    fontWeight: "500",
+    color: colors.ink.onSolid,
   },
   thumbDock: {
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "space-around",
+    justifyContent: "space-between",
     backgroundColor: colors.bg.surface,
     borderRadius: radii.xl,
     borderCurve: "continuous",
-    borderWidth: 1,
-    borderColor: colors.border.highlight,
-    paddingVertical: 14,
-    paddingHorizontal: spacing.md,
+    paddingVertical: 12,
+    paddingHorizontal: 10,
     boxShadow: shadows.raised,
   },
-  sideSlot: {
+  dockSlot: {
+    flex: 1,
     alignItems: "center",
-    gap: 6,
-    minWidth: 64,
+    gap: 5,
   },
   shutterSlot: {
+    flex: 1.2,
     alignItems: "center",
-    gap: 6,
+    gap: 5,
   },
   circleBtn: {
-    width: 48,
-    height: 48,
+    width: 44,
+    height: 44,
     borderRadius: radii.pill,
-    backgroundColor: colors.bg.surfaceRecessed,
+    backgroundColor: "rgba(255, 255, 255, 0.72)",
     borderWidth: 1,
     borderColor: colors.border.subtle,
     alignItems: "center",
@@ -592,17 +1631,18 @@ const styles = StyleSheet.create({
   },
   circleBtnActive: {
     backgroundColor: colors.ink.primary,
+    borderColor: colors.ink.primary,
   },
   shutterRing: {
-    width: 64,
-    height: 64,
+    width: 60,
+    height: 60,
     borderRadius: radii.pill,
-    borderWidth: 3,
+    borderWidth: 2.5,
     borderColor: colors.ink.primary,
     padding: 4,
     alignItems: "center",
     justifyContent: "center",
-    backgroundColor: colors.bg.surface,
+    backgroundColor: "#FFFFFF",
   },
   shutterCore: {
     backgroundColor: colors.ink.primary,
@@ -613,23 +1653,146 @@ const styles = StyleSheet.create({
     borderRadius: radii.pill,
   },
   shutterCoreStop: {
-    width: 22,
-    height: 22,
-    borderRadius: 6,
+    width: 20,
+    height: 20,
+    borderRadius: 5,
     borderCurve: "continuous",
     backgroundColor: colors.status.error,
   },
   slotCaption: {
-    fontSize: 12,
+    fontSize: 11,
     fontWeight: "500",
     color: colors.ink.secondary,
+    fontVariant: ["tabular-nums"],
   },
   btnPressedSoft: {
     opacity: 0.85,
     transform: [{ scale: 0.96 }],
   },
   btnDisabled: {
-    opacity: 0.38,
+    opacity: 0.35,
+  },
+  settingsWrap: {
+    flex: 1,
+  },
+  settingsScroll: {
+    flex: 1,
+  },
+  settingsContent: {
+    paddingTop: 4,
+    paddingBottom: spacing.lg,
+    gap: 18,
+  },
+  sectionBlock: {
+    gap: 8,
+  },
+  sectionTitle: {
+    fontSize: 12,
+    fontWeight: "600",
+    color: colors.ink.secondary,
+    paddingHorizontal: 6,
+    letterSpacing: 0.2,
+  },
+  groupBox: {
+    backgroundColor: colors.bg.surface,
+    borderRadius: radii.lg,
+    borderCurve: "continuous",
+    overflow: "hidden",
+  },
+  groupRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 16,
+    paddingVertical: 13,
+    gap: 12,
+  },
+  groupRowBorder: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.border.subtle,
+  },
+  rowPressed: {
+    backgroundColor: colors.bg.surfaceRecessed,
+  },
+  rowMuted: {
+    opacity: 0.45,
+  },
+  rowTextCol: {
+    flex: 1,
+    gap: 2,
+  },
+  rowLabel: {
+    fontSize: 15,
+    fontWeight: "500",
+    color: colors.ink.primary,
+  },
+  rowSub: {
+    fontSize: 12,
+    color: colors.ink.muted,
+    fontVariant: ["tabular-nums"],
+  },
+  rowValue: {
+    fontSize: 13,
+    fontWeight: "500",
+    color: colors.ink.secondary,
+    fontVariant: ["tabular-nums"],
+  },
+  rowActionText: {
+    fontSize: 14,
+    fontWeight: "600",
+    color: colors.ink.primary,
+  },
+  rowDangerLabel: {
+    fontSize: 15,
+    fontWeight: "500",
+    color: colors.status.error,
+  },
+  rowDangerAction: {
+    fontSize: 14,
+    fontWeight: "600",
+    color: colors.status.error,
+  },
+  radioOuter: {
+    width: 20,
+    height: 20,
+    borderRadius: radii.pill,
+    borderWidth: 1.5,
+    borderColor: colors.ink.muted,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  radioOuterActive: {
+    borderColor: colors.ink.primary,
+  },
+  radioInner: {
+    width: 10,
+    height: 10,
+    borderRadius: radii.pill,
+    backgroundColor: colors.ink.primary,
+  },
+  miniSegmentGroup: {
+    flexDirection: "row",
+    backgroundColor: colors.bg.surfaceRecessed,
+    borderRadius: radii.sm,
+    padding: 2,
+    gap: 2,
+  },
+  miniSegment: {
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  miniSegmentActive: {
+    backgroundColor: colors.ink.primary,
+  },
+  miniSegmentText: {
+    fontSize: 12,
+    fontWeight: "500",
+    color: colors.ink.secondary,
+    fontVariant: ["tabular-nums"],
+  },
+  miniSegmentTextActive: {
+    color: colors.ink.onSolid,
   },
   dimOverlay: {
     flex: 1,

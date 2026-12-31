@@ -139,12 +139,6 @@ pub async fn connect_stream(
             }
         }
 
-        if let Ok(idr_pkt) =
-            Packet::json(MessageType::ControlCmd, now_us(), &ControlCommand::RequestIdr)
-        {
-            let _ = write_packet(&mut writer, &idr_pkt).await;
-        }
-
         let _ = status_tx.send(ConnectionStatus::Connected);
 
         let mut ping_interval = tokio::time::interval(Duration::from_secs(2));
@@ -238,11 +232,30 @@ pub async fn connect_stream(
                                 }
                                 MessageType::Telemetry => {
                                     if let Ok(tel) = pkt.parse_json::<TelemetryMessage>() {
+                                        let stopped = tel.streaming == Some(false) && stats_tx.borrow().streaming;
                                         stats_tx.send_modify(|s| {
                                             s.battery_percent = tel.battery_percent;
                                             s.charging = tel.charging;
                                             s.active_lens = tel.active_lens;
+                                            if let Some(mirrored) = tel.mirror {
+                                                s.mirror = mirrored;
+                                            }
+                                            if let Some(deg) = tel.rotation_offset {
+                                                s.rotation_offset = deg % 360;
+                                            }
+                                            if let Some(is_streaming) = tel.streaming {
+                                                s.streaming = is_streaming;
+                                                if !is_streaming {
+                                                    s.fps = 0.0;
+                                                    s.bitrate_kbps = 0;
+                                                }
+                                            }
                                         });
+                                        if stopped {
+                                            for sink in &sinks {
+                                                sink.on_disconnected();
+                                            }
+                                        }
                                     }
                                 }
                                 MessageType::Pong => {
@@ -298,8 +311,6 @@ mod tests {
             let (mut socket, _) = listener.accept().await.unwrap();
             let hello = read_packet(&mut socket).await.unwrap();
             assert_eq!(hello.header.msg_type, MessageType::Hello);
-            let idr = read_packet(&mut socket).await.unwrap();
-            assert_eq!(idr.header.msg_type, MessageType::ControlCmd);
 
             let srv_hello = HelloMessage {
                 version: PROTOCOL_VERSION,
@@ -319,6 +330,9 @@ mod tests {
                 thermal_warning: false,
                 active_lens: Some("back".into()),
                 actual_fps: Some(30.0),
+                streaming: Some(false),
+                mirror: Some(false),
+                rotation_offset: Some(0),
             };
             write_packet(
                 &mut socket,
@@ -333,6 +347,7 @@ mod tests {
                 cmd.parse_json::<ControlCommand>().unwrap(),
                 ControlCommand::SetTorch { enabled: true }
             );
+            socket
         });
 
         let handle = connect_stream(addr, TransportMode::Usb, None, vec![Arc::new(DummySink)])
@@ -343,7 +358,7 @@ mod tests {
             .await
             .unwrap();
 
-        tokio::time::timeout(Duration::from_secs(2), server)
+        let _server_socket = tokio::time::timeout(Duration::from_secs(2), server)
             .await
             .unwrap()
             .unwrap();

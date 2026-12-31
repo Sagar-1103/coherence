@@ -10,6 +10,15 @@ pub const PROTOCOL_VERSION: u16 = 1;
 /// Default TCP port listened on by the mobile streamer.
 pub const DEFAULT_PORT: u16 = 47470;
 
+/// UDP port listened on by mobile devices for LAN Wi-Fi radar discovery.
+pub const DISCOVERY_PORT: u16 = 47471;
+
+/// Magic bytes sent by desktop in UDP broadcast discovery probes.
+pub const DISCOVERY_PROBE: &[u8] = b"CHRC_DISCOVER_V1";
+
+/// Expected `magic` field in mobile UDP discovery replies.
+pub const DISCOVERY_MAGIC: &str = "CHRC_HERE";
+
 /// Fixed binary header size in bytes:
 /// Magic (4) + Type (1) + Flags (1) + Timestamp_us (8) + Payload Len (4).
 pub const HEADER_SIZE: usize = 18;
@@ -176,6 +185,9 @@ pub enum ControlCommand {
     SetTorch {
         enabled: bool,
     },
+    SetMirror {
+        enabled: bool,
+    },
     SetZoom {
         ratio: f32,
     },
@@ -188,6 +200,13 @@ pub enum ControlCommand {
         fps: u32,
         bitrate_bps: u32,
     },
+    StartStream {
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+    },
+    StopStream,
     RequestIdr,
 }
 
@@ -199,6 +218,32 @@ pub struct TelemetryMessage {
     pub thermal_warning: bool,
     pub active_lens: Option<String>,
     pub actual_fps: Option<f32>,
+    #[serde(default)]
+    pub streaming: Option<bool>,
+    #[serde(default)]
+    pub mirror: Option<bool>,
+    #[serde(default)]
+    pub rotation_offset: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiscoveryAnnouncement {
+    pub magic: String,
+    pub version: u16,
+    pub device_name: String,
+    #[serde(default)]
+    pub ip: Option<String>,
+    pub port: u16,
+    #[serde(default)]
+    pub active_lens: Option<String>,
+    #[serde(default)]
+    pub battery_percent: Option<u8>,
+    #[serde(default)]
+    pub charging: Option<bool>,
+    #[serde(default)]
+    pub streaming: bool,
+    #[serde(default)]
+    pub connected: bool,
 }
 
 #[cfg(feature = "tokio")]

@@ -14,6 +14,10 @@ internal class CoherencePreviewView(
   private val surfaceView = SurfaceView(context)
   internal var onSurfaceAvailable: ((Surface?) -> Unit)? = null
 
+  fun setMirrored(mirrored: Boolean) {
+    surfaceView.scaleX = if (mirrored) -1f else 1f
+  }
+
   init {
     // Keep encoder/preview buffer 16:9 for steady Camera2 FPS; SurfaceFlinger auto-rotates SurfaceView upright.
     surfaceView.holder.setFixedSize(640, 360)

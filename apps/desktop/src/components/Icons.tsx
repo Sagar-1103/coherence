@@ -86,8 +86,9 @@ export function BoltIcon({ size = 12 }: IconProps) {
 export function RotateIcon({ size = 15 }: IconProps) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <path d="M21 12a9 9 0 1 1-3-6.7L21 8" />
-      <path d="M21 3v5h-5" />
+      <rect x="4" y="9" width="11" height="11" rx="2" />
+      <path d="M13 4h3a4 4 0 0 1 4 4v3" />
+      <path d="m17.5 9.5 2.5 2.5 2.5-2.5" />
     </svg>
   );
 }
@@ -98,6 +99,26 @@ export function MirrorIcon({ size = 15 }: IconProps) {
       <path d="M12 3v18" />
       <path d="M8 7H4v10h4" />
       <path d="M16 7h4v10h-4" />
+    </svg>
+  );
+}
+
+export function PhoneIcon({ size = 18 }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="6" y="2.5" width="12" height="19" rx="2.6" />
+      <line x1="10.5" y1="18" x2="13.5" y2="18" />
+    </svg>
+  );
+}
+
+export function RadarIcon({ size = 15 }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M19.07 4.93A10 10 0 0 0 4.93 19.07" />
+      <path d="M16.24 7.76A6 6 0 0 0 7.76 16.24" />
+      <circle cx="12" cy="12" r="2" />
+      <path d="m12 12 4.5-4.5" />
     </svg>
   );
 }

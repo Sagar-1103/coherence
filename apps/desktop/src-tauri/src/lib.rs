@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use coherence_core::adb::{list_usb_devices as adb_list_devices, remove_adb_forward, setup_adb_forward, AdbDevice};
+use coherence_core::discovery::{discover_wifi_devices as core_discover_wifi, DiscoveredDevice};
 use coherence_core::session::{connect_stream, SessionHandle};
 use coherence_core::{ConnectionStatus, DecodedFrame, StreamStats, TransportMode, VideoSink};
 use coherence_protocol::{ControlCommand, DEFAULT_PORT};
@@ -106,6 +107,13 @@ fn spawn_state_emitter(app: AppHandle, handle: &SessionHandle) {
 #[tauri::command]
 async fn list_usb_devices() -> Result<Vec<AdbDevice>, String> {
     adb_list_devices().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn discover_wifi_devices() -> Result<Vec<DiscoveredDevice>, String> {
+    core_discover_wifi(Duration::from_millis(750))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -249,6 +257,7 @@ pub fn run() {
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             list_usb_devices,
+            discover_wifi_devices,
             connect_usb,
             connect_wifi,
             disconnect,

@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { CoherenceLogo } from "./components/CoherenceLogo";
 import { VideoPreview } from "./components/VideoPreview";
+import { WifiRadar, type DiscoveredDevice } from "./components/WifiRadar";
 import {
   BoltIcon,
   EyeIcon,
@@ -30,20 +31,22 @@ type ConnectionStatus =
   | { error: string };
 
 type ConnectTab = "usb" | "wifi";
-type QualityPreset = "smooth" | "balanced" | "hd";
+type QualityPreset = "smooth" | "balanced" | "smooth60" | "hd";
 
 const QUALITY_PRESETS: Record<
   QualityPreset,
   { label: string; width: number; height: number; fps: number; bitrate_bps: number }
 > = {
-  smooth: { label: "720p Smooth", width: 1280, height: 720, fps: 30, bitrate_bps: 2_500_000 },
-  balanced: { label: "720p Sharp", width: 1280, height: 720, fps: 30, bitrate_bps: 4_000_000 },
-  hd: { label: "1080p HD", width: 1920, height: 1080, fps: 30, bitrate_bps: 6_000_000 },
+  smooth: { label: "720p30 · 2.5M", width: 1280, height: 720, fps: 30, bitrate_bps: 2_500_000 },
+  balanced: { label: "720p30 · 4M", width: 1280, height: 720, fps: 30, bitrate_bps: 4_000_000 },
+  smooth60: { label: "720p60 · 4.5M", width: 1280, height: 720, fps: 60, bitrate_bps: 4_500_000 },
+  hd: { label: "1080p30 · 6M", width: 1920, height: 1080, fps: 30, bitrate_bps: 6_000_000 },
 };
 
 interface StreamStats {
   device_name: string | null;
   transport: "usb" | "wifi" | null;
+  streaming: boolean;
   width: number;
   height: number;
   fps: number;
@@ -52,6 +55,8 @@ interface StreamStats {
   battery_percent: number | null;
   charging: boolean | null;
   active_lens: string | null;
+  mirror: boolean;
+  rotation_offset: number;
 }
 
 interface DesktopStateEvent {
@@ -68,6 +73,7 @@ function App() {
   const [stats, setStats] = useState<StreamStats>({
     device_name: null,
     transport: null,
+    streaming: false,
     width: 0,
     height: 0,
     fps: 0,
@@ -76,20 +82,29 @@ function App() {
     battery_percent: null,
     charging: null,
     active_lens: null,
+    mirror: false,
+    rotation_offset: 0,
   });
   const [connectTab, setConnectTab] = useState<ConnectTab>("usb");
   const [usbDevices, setUsbDevices] = useState<AdbDevice[]>([]);
+  const [wifiDevices, setWifiDevices] = useState<DiscoveredDevice[]>([]);
   const [wifiAddress, setWifiAddress] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
   const [torchOn, setTorchOn] = useState(false);
   const [previewVisible, setPreviewVisible] = useState(true);
   const [scanningUsb, setScanningUsb] = useState(false);
+  const [scanningWifi, setScanningWifi] = useState(false);
+  const [sweepActive, setSweepActive] = useState(false);
+  const [connectingWifiAddress, setConnectingWifiAddress] = useState<string | null>(null);
   const [quality, setQuality] = useState<QualityPreset>("smooth");
-  const [rotationOffset, setRotationOffset] = useState(0);
   const [mirror, setMirror] = useState(false);
+  const wifiScanInFlightRef = useRef(false);
+  const wifiAddressEditedRef = useRef(false);
 
   const isConnected = status === "connected";
   const isConnecting = status === "connecting";
+  const isStreaming = isConnected && stats.streaming;
+  const showWifiRadar = !isConnected && !isStreaming && connectTab === "wifi";
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -97,7 +112,8 @@ function App() {
     const unlistenPromise = listen<DesktopStateEvent>("coherence://state", (event) => {
       setStatus(event.payload.status);
       setStats(event.payload.stats);
-      if (event.payload.status === "idle") {
+      setMirror(event.payload.stats.mirror);
+      if (event.payload.status === "idle" || !event.payload.stats.streaming) {
         setTorchOn(false);
       }
     });
@@ -116,6 +132,36 @@ function App() {
       void unlistenPromise.then((unlisten) => unlisten());
     };
   }, [previewVisible]);
+
+  useEffect(() => {
+    if (!isTauriRuntime() || isConnected || connectTab !== "wifi") return;
+    void scanWifiDevices();
+  }, [connectTab, isConnected]);
+
+  async function scanWifiDevices() {
+    if (!isTauriRuntime() || wifiScanInFlightRef.current) return;
+    wifiScanInFlightRef.current = true;
+    setScanningWifi(true);
+    setSweepActive(true);
+    try {
+      const devices = await invoke<DiscoveredDevice[]>("discover_wifi_devices");
+      setWifiDevices(devices);
+      if (devices.length > 0 && !wifiAddressEditedRef.current) {
+        setWifiAddress(`${devices[0].ip}:${devices[0].port}`);
+      }
+    } catch {
+      // Background sweeps fail silently; manual IP entry remains available.
+    } finally {
+      wifiScanInFlightRef.current = false;
+      setScanningWifi(false);
+      if (
+        typeof window !== "undefined" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      ) {
+        setSweepActive(false);
+      }
+    }
+  }
 
   async function refreshUsb() {
     if (!isTauriRuntime()) return;
@@ -145,23 +191,33 @@ function App() {
     }
   }
 
-  async function handleConnectWifi(e: React.FormEvent) {
-    e.preventDefault();
+  async function connectToWifiAddress(targetAddress: string) {
     if (!isTauriRuntime()) return;
     setActionError(null);
-    if (!wifiAddress.trim()) {
-      setActionError("Enter the phone IP address shown on Coherence Mobile.");
+    const trimmed = targetAddress.trim();
+    if (!trimmed) {
+      setActionError("Select a phone on the radar or enter the IP address shown on Coherence Mobile.");
       return;
     }
+    wifiAddressEditedRef.current = false;
+    setWifiAddress(trimmed);
+    setConnectingWifiAddress(trimmed);
     setStatus("connecting");
     try {
       await invoke("connect_wifi", {
-        address: wifiAddress,
+        address: trimmed,
       });
     } catch (e) {
       setStatus("idle");
       setActionError(String(e));
+    } finally {
+      setConnectingWifiAddress(null);
     }
+  }
+
+  async function handleConnectWifi(e: React.FormEvent) {
+    e.preventDefault();
+    await connectToWifiAddress(wifiAddress);
   }
 
   async function handleDisconnect() {
@@ -169,6 +225,28 @@ function App() {
     setActionError(null);
     setTorchOn(false);
     await invoke("disconnect");
+  }
+
+  async function handleStartStream() {
+    if (!isTauriRuntime() || !isConnected) return;
+    setActionError(null);
+    const preset = QUALITY_PRESETS[quality];
+    await invoke("send_control", {
+      cmd: {
+        cmd: "start_stream",
+        width: preset.width,
+        height: preset.height,
+        fps: preset.fps,
+        bitrate_bps: preset.bitrate_bps,
+      },
+    });
+  }
+
+  async function handleStopStream() {
+    if (!isTauriRuntime() || !isConnected) return;
+    setActionError(null);
+    setTorchOn(false);
+    await invoke("send_control", { cmd: { cmd: "stop_stream" } });
   }
 
   async function handleSwitchLens() {
@@ -182,6 +260,19 @@ function App() {
     const next = !torchOn;
     setTorchOn(next);
     await invoke("send_control", { cmd: { cmd: "set_torch", enabled: next } });
+  }
+
+  async function handleToggleMirror() {
+    const next = !mirror;
+    setMirror(next);
+    if (!isTauriRuntime() || !isConnected) return;
+    await invoke("send_control", { cmd: { cmd: "set_mirror", enabled: next } });
+  }
+
+  async function handleRotateStep() {
+    if (!isTauriRuntime() || !isConnected) return;
+    const next = (stats.rotation_offset + 90) % 360;
+    await invoke("send_control", { cmd: { cmd: "set_rotation", degrees: next } });
   }
 
   async function handleQualityChange(next: QualityPreset) {
@@ -217,15 +308,15 @@ function App() {
     <main className="workspace">
       <header className="topbar">
         <div className="brand">
-          <CoherenceLogo size={26} />
-          <h1 className="title">Coherence Desktop</h1>
+          <CoherenceLogo size={22} />
+          <h1 className="title">Coherence</h1>
         </div>
 
         <div className="topbar-right">
-          {isConnected && (
+          {isStreaming && (
             <button
               type="button"
-              className="pill-action"
+              className="quiet-action"
               onClick={() => void handleTogglePreview()}
               aria-pressed={!previewVisible}
             >
@@ -233,10 +324,10 @@ function App() {
               <span>{previewVisible ? "Hide preview" : "Show preview"}</span>
             </button>
           )}
-          <div className="status-pill" aria-live="polite">
+          <span className="inline-status" aria-live="polite">
             <span
               className={`dot ${
-                isConnected
+                isStreaming || isConnected
                   ? "dot-live"
                   : isConnecting
                     ? "dot-warn dot-pulse"
@@ -245,82 +336,117 @@ function App() {
             />
             <span>
               {isConnected
-                ? `${stats.device_name ?? "Connected"}${stats.transport ? ` · ${stats.transport.toUpperCase()}` : ""}`
+                ? `${stats.device_name ?? "Phone"} · ${stats.transport?.toUpperCase() ?? "USB"} · ${isStreaming ? "Live" : "Connected"}`
                 : isConnecting
                   ? "Connecting…"
-                  : "Standby"}
+                  : "Not connected"}
             </span>
-          </div>
+          </span>
         </div>
       </header>
 
       <section className="stage" aria-label="Camera viewfinder">
         <div className="preview-stage">
-          <div className="stage-glow" aria-hidden="true" />
-
           <VideoPreview
-            active={isConnected && previewVisible}
-            rotationOffset={rotationOffset}
+            active={isStreaming && previewVisible}
+            rotationOffset={0}
             mirror={mirror}
-            className={`preview-canvas ${isConnected && previewVisible ? "visible" : "hidden"}`}
+            className={`preview-canvas ${isStreaming && previewVisible ? "visible" : "hidden"}`}
           />
 
-          <div className="hud-top">
-            <div className="hud-pill">
-              <span
-                className={`dot ${
-                  isConnected
-                    ? "dot-live"
-                    : isConnecting
-                      ? "dot-warn dot-pulse"
-                      : "dot-standby"
-                }`}
-              />
-              <span>
-                {isConnected
-                  ? stats.width > 0
-                    ? `LIVE · ${stats.width}×${stats.height}`
-                    : "LIVE"
-                  : isConnecting
-                    ? "PAIRING"
-                    : "720P30 · H.264"}
-              </span>
+          {isStreaming && (
+            <div className="stage-osd" aria-live="off">
+              <span className="dot dot-live" />
+              {stats.width > 0 && (
+                <>
+                  <span>
+                    {stats.width}×{stats.height}
+                  </span>
+                  <span className="hud-sep" aria-hidden="true">·</span>
+                </>
+              )}
+              <span>{stats.fps.toFixed(1)} fps</span>
+              <span className="hud-sep" aria-hidden="true">·</span>
+              <span>{(stats.bitrate_kbps / 1000).toFixed(2)} Mbps</span>
+              <span className="hud-sep" aria-hidden="true">·</span>
+              <span>{stats.rtt_ms !== null ? `${stats.rtt_ms} ms` : "—"}</span>
+              {stats.battery_percent !== null && (
+                <>
+                  <span className="hud-sep" aria-hidden="true">·</span>
+                  <span className="hud-battery">
+                    {stats.battery_percent}%
+                    {stats.charging ? <BoltIcon size={11} /> : null}
+                  </span>
+                </>
+              )}
             </div>
+          )}
 
-            {isConnected && (
-              <div className="hud-pill hud-metrics">
-                <span>{stats.fps.toFixed(1)} fps</span>
-                <span className="hud-sep" aria-hidden="true">·</span>
-                <span>{(stats.bitrate_kbps / 1000).toFixed(2)} Mbps</span>
-                <span className="hud-sep" aria-hidden="true">·</span>
-                <span>{stats.rtt_ms !== null ? `${stats.rtt_ms} ms` : "—"}</span>
-                {stats.battery_percent !== null && (
-                  <>
-                    <span className="hud-sep" aria-hidden="true">·</span>
-                    <span className="hud-battery">
-                      {stats.battery_percent}%
-                      {stats.charging ? <BoltIcon size={11} /> : null}
-                    </span>
-                  </>
-                )}
-              </div>
-            )}
-          </div>
-
-          {(!isConnected || !previewVisible) && (
-            <div className="preview-standby">
-              <div className="standby-halo">
-                <CoherenceLogo size={34} />
-              </div>
-              <p className="standby-title">
-                {isConnected ? "Preview paused" : "Waiting for mobile camera"}
+          {showWifiRadar ? (
+            <WifiRadar
+              devices={wifiDevices}
+              scanning={scanningWifi}
+              sweepActive={sweepActive}
+              connectingAddress={connectingWifiAddress}
+              onSweepCycleEnd={() => {
+                if (!wifiScanInFlightRef.current) {
+                  setSweepActive(false);
+                }
+              }}
+              onSelectDevice={(device) =>
+                void connectToWifiAddress(`${device.ip}:${device.port}`)
+              }
+            />
+          ) : !isConnected ? (
+            <div className="stage-message">
+              <p className="stage-title">
+                {readyUsb
+                  ? `${readyUsb.model ?? readyUsb.serial}`
+                  : unauthorizedUsb
+                    ? "USB permission needed"
+                    : "No phone connected"}
               </p>
-              <p className="standby-sub">
-                {isConnected
-                  ? "Your camera feed stays live in the background while preview rendering is paused."
-                  : "Start streaming in Coherence Mobile, then connect over USB or Wi-Fi below."}
+              <p className="stage-sub">
+                {readyUsb
+                  ? "Ready to pair over USB. Click Connect USB below."
+                  : unauthorizedUsb
+                    ? "Accept the USB debugging prompt on your phone."
+                    : "Plug in an Android phone with USB debugging enabled, or switch to Wi-Fi."}
               </p>
             </div>
+          ) : isConnected && !isStreaming ? (
+            <div className="stage-message">
+              <div className="stage-connected-line">
+                <span className="dot dot-live" />
+                <span>
+                  Connected via {stats.transport?.toUpperCase() ?? "USB"}
+                  {stats.rtt_ms !== null ? ` · ${stats.rtt_ms} ms` : ""}
+                  {stats.battery_percent !== null ? ` · ${stats.battery_percent}%` : ""}
+                </span>
+              </div>
+              <h2 className="stage-device-name">
+                {stats.device_name ?? "Phone"}
+              </h2>
+              <p className="stage-sub">
+                {stats.active_lens === "front" ? "Front" : "Back"} camera · {QUALITY_PRESETS[quality].label}
+              </p>
+              <button
+                type="button"
+                className="btn stage-start-btn"
+                onClick={() => void handleStartStream()}
+              >
+                Start Stream
+              </button>
+            </div>
+          ) : (
+            !previewVisible && (
+              <div className="stage-message">
+                <p className="stage-title">Preview paused</p>
+                <p className="stage-sub">
+                  Stream continues running while preview rendering is off.
+                </p>
+              </div>
+            )
           )}
         </div>
       </section>
@@ -410,31 +536,62 @@ function App() {
                 className="dock-action-row dock-panel-enter"
                 onSubmit={(e) => void handleConnectWifi(e)}
               >
-                <input
-                  id="wifi-address"
-                  name="wifiAddress"
-                  type="text"
-                  className="ip-input"
-                  value={wifiAddress}
-                  onChange={(e) => {
-                    setActionError(null);
-                    setWifiAddress(e.currentTarget.value);
-                  }}
-                  placeholder="192.168.1.42:47470"
-                  aria-label="Phone IP address and port"
-                  autoComplete="off"
-                />
+                <div className="ip-input-wrap">
+                  <input
+                    id="wifi-address"
+                    name="wifiAddress"
+                    type="text"
+                    className="ip-input"
+                    value={wifiAddress}
+                    onChange={(e) => {
+                      const val = e.currentTarget.value;
+                      wifiAddressEditedRef.current = val.trim().length > 0;
+                      setActionError(null);
+                      setWifiAddress(val);
+                    }}
+                    placeholder="192.168.1.42:47470"
+                    aria-label="Phone IP address and port"
+                    autoComplete="off"
+                  />
+                  {wifiDevices.length > 0 &&
+                    wifiAddress.trim() !== `${wifiDevices[0].ip}:${wifiDevices[0].port}` && (
+                      <button
+                        type="button"
+                        className="ip-autofill-btn"
+                        onClick={() => {
+                          wifiAddressEditedRef.current = false;
+                          setActionError(null);
+                          setWifiAddress(`${wifiDevices[0].ip}:${wifiDevices[0].port}`);
+                        }}
+                        title={`Fill ${wifiDevices[0].device_name} IP`}
+                      >
+                        Use {wifiDevices[0].ip}
+                      </button>
+                    )}
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-soft btn-circle"
+                  onClick={() => void scanWifiDevices()}
+                  disabled={scanningWifi || sweepActive}
+                  aria-label="Scan Wi-Fi devices"
+                  title="Scan Wi-Fi devices"
+                >
+                  <span className={scanningWifi || sweepActive ? "spin-icon" : ""}>
+                    <RefreshIcon size={15} />
+                  </span>
+                </button>
                 <button
                   type="submit"
                   className="btn btn-primary"
-                  disabled={isConnecting}
+                  disabled={isConnecting || !wifiAddress.trim()}
                 >
                   {isConnecting ? "Connecting…" : "Connect Wi-Fi"}
                 </button>
               </form>
             )}
           </div>
-        ) : (
+        ) : !isStreaming ? (
           <div className="dock-card dock-active">
             <div className="active-controls-left">
               <button
@@ -445,28 +602,73 @@ function App() {
                 <FlipCameraIcon size={15} />
                 <span>{stats.active_lens === "front" ? "Front lens" : "Back lens"}</span>
               </button>
+              <select
+                aria-label="Stream quality preset"
+                className="quality-select"
+                value={quality}
+                onChange={(e) => void handleQualityChange(e.currentTarget.value as QualityPreset)}
+              >
+                {Object.entries(QUALITY_PRESETS).map(([key, preset]) => (
+                  <option key={key} value={key}>
+                    {preset.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="active-controls-left">
               <button
                 type="button"
-                className={`btn ${torchOn ? "btn-primary" : "btn-soft"}`}
-                disabled={stats.active_lens === "front"}
-                onClick={() => void handleToggleTorch()}
+                className="btn btn-primary"
+                onClick={() => void handleStartStream()}
               >
-                <TorchIcon size={15} />
-                <span>{torchOn ? "Torch on" : "Torch"}</span>
+                Start Stream
               </button>
               <button
                 type="button"
-                className="btn btn-soft btn-circle"
-                onClick={() => setRotationOffset((r) => (r + 90) % 360)}
+                className="btn btn-soft"
+                onClick={() => void handleDisconnect()}
+              >
+                Disconnect
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="dock-card dock-active">
+            <div className="active-controls-left">
+              <button
+                type="button"
+                className="btn btn-soft"
+                onClick={() => void handleSwitchLens()}
+                title="Switch camera lens"
+              >
+                <FlipCameraIcon size={15} />
+                <span>{stats.active_lens === "front" ? "Front" : "Back"}</span>
+              </button>
+              <button
+                type="button"
+                className={`btn btn-circle ${torchOn ? "btn-primary" : "btn-soft"}`}
+                disabled={stats.active_lens === "front"}
+                onClick={() => void handleToggleTorch()}
+                aria-pressed={torchOn}
+                aria-label="Toggle torch"
+                title={torchOn ? "Torch on" : "Torch"}
+              >
+                <TorchIcon size={15} />
+              </button>
+              <button
+                type="button"
+                className={`btn ${stats.rotation_offset > 0 ? "btn-primary" : "btn-soft btn-circle"}`}
+                onClick={() => void handleRotateStep()}
                 aria-label="Rotate video 90 degrees"
-                title="Rotate 90°"
+                title={`Rotate 90° (${stats.rotation_offset}°)`}
               >
                 <RotateIcon size={15} />
+                {stats.rotation_offset > 0 && <span>{stats.rotation_offset}°</span>}
               </button>
               <button
                 type="button"
                 className={`btn btn-circle ${mirror ? "btn-primary" : "btn-soft"}`}
-                onClick={() => setMirror((m) => !m)}
+                onClick={() => void handleToggleMirror()}
                 aria-pressed={mirror}
                 aria-label="Mirror video horizontally"
                 title="Mirror"
@@ -486,13 +688,22 @@ function App() {
                 ))}
               </select>
             </div>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => void handleDisconnect()}
-            >
-              Disconnect
-            </button>
+            <div className="active-controls-right">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void handleStopStream()}
+              >
+                Stop Stream
+              </button>
+              <button
+                type="button"
+                className="btn btn-soft"
+                onClick={() => void handleDisconnect()}
+              >
+                Disconnect
+              </button>
+            </div>
           </div>
         )}
 
